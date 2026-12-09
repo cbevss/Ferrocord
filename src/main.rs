@@ -14,7 +14,15 @@ mod ui;
 mod update;
 mod voice;
 
+/// Pick the TLS crypto provider. Two are compiled in (ring through songbird's
+/// HTTP client, aws-lc-rs through ours), and rustls refuses to guess, so
+/// without this the first HTTPS/WSS connection panics.
+fn install_tls() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 fn main() -> eframe::Result {
+    install_tls();
     // CrashHandler: write panics to a file so the next start can say what happened.
     std::panic::set_hook(Box::new(|info| {
         let dir = settings::config_dir();
@@ -59,4 +67,16 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("Ferrocord", options, Box::new(move |cc| Ok(Box::new(ui::FerroApp::new(cc, opts)))))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Regression: with two TLS providers compiled in, building a TLS config
+    /// panicked ("Could not automatically determine the process-level
+    /// CryptoProvider"), which closed the app right after signing in.
+    #[test]
+    fn tls_config_builds() {
+        super::install_tls();
+        let _ = rustls::ClientConfig::builder();
+    }
 }

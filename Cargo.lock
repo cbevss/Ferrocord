@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "ferrocord"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1819,6 +1819,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.5",
  "rfd",
+ "rustls 0.23.48",
  "serde",
  "serde_json",
  "sha2 0.10.9",
