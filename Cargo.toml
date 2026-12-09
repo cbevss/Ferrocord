@@ -1,0 +1,48 @@
+[package]
+name = "ferrocord"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.22.1"
+memmap2 = "0.9"
+chrono = "0.4.45"
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow"] }
+egui_extras = { version = "0.38.0", features = ["file", "image", "gif", "webp"] }
+futures-util = "0.3.34"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+keyring = "4.2.0"
+notify-rust = "4.19.0"
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2", "multipart", "query"] }
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"] }
+emojis = "0.9.1"
+songbird = { version = "0.6.1", default-features = false, features = ["driver", "gateway", "receive", "rustls", "tungstenite"] }
+cpal = "0.18.2"
+symphonia = { version = "0.5", default-features = false, features = ["pcm"] }
+async-trait = "0.1"
+openh264 = "0.9.10"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WindowsWebServices", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_Shell"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[build-dependencies]
+winresource = "0.1"
+
+# songbird with a fix for decrypting incoming DAVE audio that carries RTP header extensions.
+[patch.crates-io]
+songbird = { path = "vendor/songbird" }
+serenity-voice-model = { path = "vendor/serenity-voice-model" }

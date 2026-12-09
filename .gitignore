@@ -1,0 +1,4 @@
+/target
+/dist
+# Local build copy; releases are published on GitHub instead.
+/Ferrocord.exe
