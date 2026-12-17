@@ -29,8 +29,7 @@ Uninstall it from Settings → Apps like any other app.
 hours, downloads a new version in the background and shows a green arrow in
 the title bar. Click it to restart into the new version, or it installs when
 you next close Ferrocord. You can turn this off or check by hand in
-Settings → About. `Ferrocord-Portable.exe` runs without installing but
-doesn't update itself.
+Settings → About.
 
 ## Build it yourself
 

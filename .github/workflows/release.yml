@@ -1,10 +1,13 @@
 # Push a tag like v0.3.0 (matching the version in Cargo.toml) to build and
 # publish a release. Installed copies of Ferrocord pick it up automatically.
+#
+# Push a tag like preview-2026-12-17 to publish a pre-release instead, which
+# installed copies do not update to. Either way only the installer is published.
 name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v*", "preview-*"]
 
 permissions:
   contents: write
@@ -19,7 +22,8 @@ jobs:
         shell: pwsh
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
-          if ("v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} doesn't match Cargo.toml version $v" }
+          $preview = "${{ github.ref_name }}".StartsWith("preview-")
+          if (-not $preview -and "v$v" -ne "${{ github.ref_name }}") { throw "Tag ${{ github.ref_name }} doesn't match Cargo.toml version $v" }
           "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - uses: dtolnay/rust-toolchain@stable
@@ -46,7 +50,6 @@ jobs:
           }
           & $iscc "/DAppVersion=$env:VERSION" installer\ferrocord.iss
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
-          Copy-Item target\release\ferrocord.exe dist\Ferrocord-Portable.exe
           $hash = (Get-FileHash dist\Ferrocord-Setup.exe -Algorithm SHA256).Hash.ToLower()
           "$hash  Ferrocord-Setup.exe" | Out-File -FilePath dist\Ferrocord-Setup.exe.sha256 -Encoding ascii -NoNewline
 
@@ -55,5 +58,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $notes = "Download **Ferrocord-Setup.exe** and run it. Ferrocord installs for your user only (no admin prompt) and updates itself from here.`n`nFerrocord-Portable.exe runs without installing, but doesn't update itself."
-          gh release create "${{ github.ref_name }}" dist/Ferrocord-Setup.exe dist/Ferrocord-Setup.exe.sha256 dist/Ferrocord-Portable.exe --title "Ferrocord $env:VERSION" --notes $notes
+          $tag = "${{ github.ref_name }}"
+          if ($tag.StartsWith("preview-")) {
+            $notes = "Preview build, **not tested against real Discord accounts**. Download **Ferrocord-Setup.exe** and run it; it installs over an existing Ferrocord (no admin prompt). This is a pre-release, so installed copies do not update to it by themselves. See the README for what is and isn't built."
+            gh release create $tag dist/Ferrocord-Setup.exe dist/Ferrocord-Setup.exe.sha256 --prerelease --title "Ferrocord preview ($($tag.Substring(8)))" --notes $notes
+          } else {
+            $notes = "Download **Ferrocord-Setup.exe** and run it. Ferrocord installs for your user only (no admin prompt) and updates itself from here."
+            gh release create $tag dist/Ferrocord-Setup.exe dist/Ferrocord-Setup.exe.sha256 --title "Ferrocord $env:VERSION" --notes $notes
+          }
