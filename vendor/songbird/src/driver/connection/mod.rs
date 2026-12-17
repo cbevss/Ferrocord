@@ -81,7 +81,7 @@ impl Connection {
                 video: video.as_ref().map(|_| true),
                 streams: video.as_ref().map(|_| {
                     vec![crate::model::payload::StreamSpec {
-                        kind: "screen".into(),
+                        kind: video.as_ref().map_or("screen", |v| v.kind).into(),
                         rid: "100".into(),
                         quality: 100,
                     }]

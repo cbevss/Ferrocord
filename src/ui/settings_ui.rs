@@ -51,14 +51,27 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Client, acts: &mut Vec<Action>) {
         };
         head(ui, "USER SETTINGS");
         nav_item(ui, "My Account", SettingsPage::Account);
+        nav_item(ui, "Profiles", SettingsPage::Profiles);
+        nav_item(ui, "Authorized Apps", SettingsPage::AuthorizedApps);
+        nav_item(ui, "Privacy & Safety", SettingsPage::Privacy);
         nav_item(ui, "Devices", SettingsPage::Devices);
+        nav_item(ui, "Connections", SettingsPage::Connections);
         nav_item(ui, "Friend Invites", SettingsPage::FriendInvites);
+        sep(ui, nav_rect.width());
+        head(ui, "BILLING SETTINGS");
+        nav_item(ui, "Nitro & Billing", SettingsPage::Nitro);
         sep(ui, nav_rect.width());
         head(ui, "APP SETTINGS");
         nav_item(ui, "Appearance", SettingsPage::Appearance);
+        nav_item(ui, "Accessibility", SettingsPage::Accessibility);
+        nav_item(ui, "Voice & Video", SettingsPage::Voice);
         nav_item(ui, "Chat", SettingsPage::Chat);
         nav_item(ui, "Notifications", SettingsPage::Notifications);
-        nav_item(ui, "Voice & Audio", SettingsPage::Voice);
+        nav_item(ui, "Keybinds", SettingsPage::Keybinds);
+        nav_item(ui, "Activity Privacy", SettingsPage::ActivityPrivacy);
+        nav_item(ui, "Registered Games", SettingsPage::Games);
+        nav_item(ui, "Streamer Mode", SettingsPage::StreamerMode);
+        nav_item(ui, "Advanced", SettingsPage::Advanced);
         sep(ui, nav_rect.width());
         head(ui, "FERROCORD");
         nav_item(ui, "Plugins", SettingsPage::Plugins);
@@ -109,6 +122,17 @@ pub fn show(ui: &mut Ui, rect: Rect, c: &mut Client, acts: &mut Vec<Action>) {
             SettingsPage::Voice => voice(ui, c),
             SettingsPage::Plugins => plugins_page(ui, c, acts),
             SettingsPage::About => about(ui, c),
+            SettingsPage::Profiles => super::settings_more::profiles(ui, c, acts),
+            SettingsPage::AuthorizedApps => super::settings_more::authorized_apps(ui, c, acts),
+            SettingsPage::Connections => super::settings_more::connections(ui, c, acts),
+            SettingsPage::Nitro => super::settings_more::nitro(ui, c, acts),
+            SettingsPage::Accessibility => super::settings_more::accessibility(ui, c),
+            SettingsPage::Keybinds => super::settings_more::keybinds(ui, c),
+            SettingsPage::Games => super::settings_more::games(ui, c),
+            SettingsPage::StreamerMode => super::settings_more::streamer_mode(ui, c),
+            SettingsPage::Advanced => super::settings_more::advanced(ui, c),
+            SettingsPage::Privacy => super::settings_more::privacy(ui, c, acts),
+            SettingsPage::ActivityPrivacy => super::settings_more::activity_privacy(ui, c, acts),
         }
         ui.add_space(80.0);
     });
@@ -119,12 +143,12 @@ fn sep(ui: &mut Ui, w: f32) {
     ui.painter().line_segment([pos2(r.left() + 10.0, r.center().y), pos2(r.right() - 10.0, r.center().y)], Stroke::new(1.0, p().divider));
 }
 
-fn title(ui: &mut Ui, t: &str) {
+pub(super) fn title(ui: &mut Ui, t: &str) {
     ui.label(RichText::new(t).font(fh(20.0)).color(p().header));
     ui.add_space(20.0);
 }
 
-fn divider(ui: &mut Ui) {
+pub(super) fn divider(ui: &mut Ui) {
     ui.add_space(16.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().rect_filled(r, 0.0, p().divider);
@@ -132,7 +156,7 @@ fn divider(ui: &mut Ui) {
 }
 
 /// A labelled switch row with a description, like Discord's settings rows.
-fn toggle_row(ui: &mut Ui, label: &str, desc: &str, value: &mut bool) -> bool {
+pub(super) fn toggle_row(ui: &mut Ui, label: &str, desc: &str, value: &mut bool) -> bool {
     let pal = p();
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -180,8 +204,9 @@ fn account(ui: &mut Ui, c: &mut Client, acts: &mut Vec<Action>) {
                 ui.add_space(14.0);
             };
             row(ui, "DISPLAY NAME", me.global_name.as_deref().unwrap_or(&me.username));
-            row(ui, "USERNAME", &me.username);
-            row(ui, "USER ID", &me.id);
+            let hide = c.settings.extra.streamer_mode && c.settings.extra.streamer_hide_personal;
+            row(ui, "USERNAME", if hide { "Hidden by Streamer Mode" } else { &me.username });
+            row(ui, "USER ID", if hide { "Hidden by Streamer Mode" } else { &me.id });
             ui.label(RichText::new("Change these on discord.com — Ferrocord doesn't edit your account.").font(f(13.0)).color(pal.muted));
         });
     });
@@ -486,6 +511,25 @@ fn appearance(ui: &mut Ui, c: &mut Client) {
         }
         ui.label(RichText::new("Right-click a theme to edit a copy of it.").color(pal.muted));
     });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if button(ui, "Import BetterDiscord theme", pal.input, 0.0).clicked() {
+            if let Some(path) = rfd::FileDialog::new().set_title("Pick a BetterDiscord theme").add_filter("Theme", &["css"]).pick_file() {
+                let made = std::fs::read_to_string(&path).ok().and_then(|css| crate::theme::from_betterdiscord(&css, &c.settings.active_theme()));
+                match made {
+                    Some((t, n)) => {
+                        c.settings.custom_themes.retain(|x| x.name != t.name);
+                        c.settings.theme = t.name.clone();
+                        c.toast(format!("Imported \"{}\" ({n} colours).", t.name), false);
+                        c.settings.custom_themes.push(t);
+                        c.settings_dirty = true;
+                    }
+                    None => c.toast("That file sets no colours Ferrocord can use. Themes that restyle Discord's web page can't be imported.", true),
+                }
+            }
+        }
+        ui.label(RichText::new("Takes the theme's colours; layout and image changes don't carry over.").color(pal.muted));
+    });
     if let Some(t) = edit {
         c.theme_editor = Some(t);
     }
@@ -563,7 +607,7 @@ fn notifications(ui: &mut Ui, c: &mut Client) {
 
 fn voice(ui: &mut Ui, c: &mut Client) {
     let pal = p();
-    title(ui, "Voice & Audio");
+    title(ui, "Voice & Video");
     if c.audio_devices.is_none() {
         c.audio_devices = Some(if c.demo { (vec![], vec![]) } else { crate::voice::devices() });
     }
@@ -622,8 +666,34 @@ fn voice(ui: &mut Ui, c: &mut Client) {
     if toggle_row(ui, "Join muted", "Start every voice call with your mic muted.", &mut m) {
         v.self_mute = m;
     }
+    label(ui, "CAMERA");
+    if c.more.cameras.is_none() {
+        c.more.cameras = Some(if c.demo { vec![] } else { crate::camera::names() });
+    }
+    let cams = c.more.cameras.clone().unwrap_or_default();
+    let shown = if v.camera.is_empty() { "Default".to_owned() } else { v.camera.clone() };
+    egui::ComboBox::from_id_salt("vcam").width(w - 8.0).selected_text(shown).show_ui(ui, |ui| {
+        ui.selectable_value(&mut v.camera, String::new(), "Default");
+        for d in &cams {
+            ui.selectable_value(&mut v.camera, d.clone(), d);
+        }
+    });
+    ui.add_space(16.0);
+    toggle_row(ui, "Noise Suppression", "Removes steady background noise like fans and keyboard hum from your mic. Your voice is sent in mono while it is on.", &mut v.noise_suppression);
+    toggle_row(ui, "Push to Talk", "Your mic only sends while you hold the key below. It works while Ferrocord is in the background too.", &mut v.ptt);
+    if v.ptt {
+        label(ui, "PUSH TO TALK KEY");
+        let shown = crate::settings::PTT_KEYS.iter().find(|k| k.0 == v.ptt_key).map_or("Pick a key", |k| k.1);
+        egui::ComboBox::from_id_salt("vptt").width(w - 8.0).selected_text(shown).show_ui(ui, |ui| {
+            for (code, name) in crate::settings::PTT_KEYS {
+                ui.selectable_value(&mut v.ptt_key, *code, *name);
+            }
+        });
+        ui.add_space(16.0);
+    }
+    toggle_row(ui, "Video in calls", "Send and receive camera video. Takes effect the next time you join voice; turn it off if voice stops connecting.", &mut v.video);
     ui.label(
-        RichText::new("Voice is end-to-end encrypted (DAVE), like Discord's own app. Noise suppression and echo cancellation aren't built yet — headphones help.")
+        RichText::new("Voice is end-to-end encrypted (DAVE), like Discord's own app. Echo cancellation isn't built yet — headphones help.")
             .font(f(13.0))
             .color(pal.muted),
     );
@@ -918,11 +988,27 @@ fn plugin_options_window(ctx: &egui::Context, c: &mut Client, name: &str, keep: 
                     }
                 }
                 "Translate" => {
-                    ui.horizontal(|ui| {
-                        ui.label("Translate into language code:");
-                        ui.add(egui::TextEdit::singleline(&mut o.translate_target).desired_width(60.0));
-                    });
-                    ui.label(RichText::new("For example en, es, de, fr, ja. Message text is sent to Google Translate only when you click Translate.").color(pal.muted));
+                    use super::translate::{LANGS, lang_name};
+                    for (label, value, auto) in [
+                        ("Received messages, from", &mut o.translate_source, true),
+                        ("Received messages, to", &mut o.translate_target, false),
+                        ("Sent messages, from", &mut o.translate_sent_source, true),
+                        ("Sent messages, to", &mut o.translate_sent_target, false),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(label);
+                            egui::ComboBox::from_id_salt(("tr-opt", label)).selected_text(lang_name(value).to_owned()).show_ui(ui, |ui| {
+                                if auto {
+                                    ui.selectable_value(value, "auto".to_owned(), "Detect language");
+                                }
+                                for (code, name) in LANGS {
+                                    ui.selectable_value(value, (*code).to_owned(), *name);
+                                }
+                            });
+                        });
+                    }
+                    ui.checkbox(&mut o.translate_auto, "Auto Translate: translate my messages before they are sent");
+                    ui.label(RichText::new("Text goes to Google Translate when you click Translate on a message and, with Auto Translate on, every time you send one. The button in the message box opens these settings too.").color(pal.muted));
                 }
                 "ReverseImageSearch" => {
                     for (e, l) in [

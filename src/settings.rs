@@ -60,6 +60,12 @@ pub struct PluginOptions {
     pub custom_idle_minutes: u32,
     pub text_replace: Vec<ReplaceRule>,
     pub translate_target: String,
+    /// Language of messages you receive; "auto" detects it.
+    pub translate_source: String,
+    /// Languages for what you send, and whether to translate it before sending.
+    pub translate_sent_source: String,
+    pub translate_sent_target: String,
+    pub translate_auto: bool,
     pub reverse_search: ReverseSearchEngine,
     pub show_me_your_name_username_first: bool,
     pub quick_reactions: Vec<String>,
@@ -77,6 +83,10 @@ impl Default for PluginOptions {
             custom_idle_minutes: 10,
             text_replace: Vec::new(),
             translate_target: "en".into(),
+            translate_source: "auto".into(),
+            translate_sent_source: "auto".into(),
+            translate_sent_target: "en".into(),
+            translate_auto: false,
             reverse_search: ReverseSearchEngine::GoogleLens,
             show_me_your_name_username_first: false,
             quick_reactions: ["👍", "❤️", "😂", "😮", "😢", "🔥", "🎉", "👀"].iter().map(|s| s.to_string()).collect(),
@@ -111,6 +121,57 @@ pub struct Settings {
     pub voice: VoiceSettings,
     /// Download and install new versions from GitHub automatically.
     pub auto_update: bool,
+    /// Server list and channel list together, in points (you can drag the edge).
+    pub sidebar_width: f32,
+    /// The thread panel beside the chat.
+    pub thread_width: f32,
+    /// Starred GIFs: page link, moving picture, width, height.
+    pub favourite_gifs: Vec<(String, String, f32, f32)>,
+    pub extra: Extra,
+}
+
+/// Accessibility, streamer mode and advanced options.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Extra {
+    /// Show the Copy ID menu entries.
+    pub developer_mode: bool,
+    /// Animated stickers: 0 always, 1 when pointed at, 2 never.
+    pub sticker_animation: u8,
+    pub send_button: bool,
+    pub streamer_mode: bool,
+    pub streamer_hide_personal: bool,
+    pub streamer_hide_invites: bool,
+    pub streamer_no_notifications: bool,
+    /// Shortcuts changed from their defaults.
+    pub keybinds: Vec<Keybind>,
+    /// Programs shown as "Playing ..." while they run.
+    pub games: Vec<Game>,
+    pub share_games: bool,
+}
+
+/// One keyboard shortcut. An empty `key` means the action has none.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct Keybind {
+    pub action: String,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    /// The key's name, as egui spells it.
+    pub key: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct Game {
+    pub name: String,
+    /// The program's file name, like `game.exe`.
+    pub exe: String,
+}
+
+impl Default for Extra {
+    fn default() -> Self {
+        Extra { developer_mode: true, sticker_animation: 0, send_button: false, streamer_mode: false, streamer_hide_personal: true, streamer_hide_invites: true, streamer_no_notifications: true, keybinds: Vec::new(), games: Vec::new(), share_games: true }
+    }
 }
 
 /// Voice & audio options.
@@ -129,6 +190,16 @@ pub struct VoiceSettings {
     pub self_deaf: bool,
     /// Per-user playback volume, 0.0 – 2.0.
     pub user_volumes: HashMap<String, f32>,
+    /// Offer and accept video (cameras) on voice connections.
+    pub video: bool,
+    /// Camera name; empty = the first one.
+    pub camera: String,
+    /// Clean background noise out of the mic.
+    pub noise_suppression: bool,
+    /// Only send the mic while a key is held.
+    pub ptt: bool,
+    /// That key, as a Windows virtual-key code.
+    pub ptt_key: u32,
 }
 
 impl Default for VoiceSettings {
@@ -139,6 +210,11 @@ impl Default for VoiceSettings {
             input_volume: 1.0,
             output_volume: 1.0,
             sensitivity_db: -50.0,
+            video: true,
+            camera: String::new(),
+            noise_suppression: false,
+            ptt: false,
+            ptt_key: 0xC0,
             self_mute: false,
             self_deaf: false,
             user_volumes: HashMap::new(),
@@ -168,6 +244,10 @@ impl Default for Settings {
             open_folders: Vec::new(),
             voice: VoiceSettings::default(),
             auto_update: true,
+            sidebar_width: 375.0,
+            thread_width: 480.0,
+            favourite_gifs: Vec::new(),
+            extra: Extra::default(),
         }
     }
 }
@@ -240,3 +320,23 @@ impl Settings {
             .unwrap_or_default()
     }
 }
+
+/// Keys offered for push-to-talk: Windows virtual-key code and name.
+pub const PTT_KEYS: &[(u32, &str)] = &[
+    (0xC0, "` (backtick)"),
+    (0x14, "Caps Lock"),
+    (0xA2, "Left Ctrl"),
+    (0xA3, "Right Ctrl"),
+    (0xA4, "Left Alt"),
+    (0xA5, "Right Alt"),
+    (0xA0, "Left Shift"),
+    (0xA1, "Right Shift"),
+    (0x05, "Mouse Button 4"),
+    (0x06, "Mouse Button 5"),
+    (0x04, "Middle Mouse Button"),
+    (0x56, "V"),
+    (0x54, "T"),
+    (0x7B, "F12"),
+    (0x91, "Scroll Lock"),
+    (0x13, "Pause"),
+];

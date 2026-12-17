@@ -45,6 +45,12 @@ pub enum VoiceEvent {
     Notice(String),
     /// Our Go Live stream started (true) or ended (false).
     Streaming(bool),
+    /// Our camera went on or off.
+    Camera(bool),
+    /// A new video frame is ready to show (see `crate::video`).
+    Picture,
+    /// The stream we were watching is over.
+    WatchEnded,
 }
 
 pub enum VoiceCmd {
@@ -62,6 +68,14 @@ pub enum VoiceCmd {
     StreamServer { token: String, endpoint: Option<String> },
     /// Stop sending our stream (we stopped it, or Discord deleted it).
     StreamEnd,
+    /// STREAM_CREATE for a stream we asked to watch.
+    WatchCreate { rtc_server_id: String, rtc_channel_id: Option<String> },
+    WatchServer { token: String, endpoint: Option<String> },
+    WatchEnd,
+    /// Turn our camera on or off.
+    Camera(bool),
+    /// Play a soundboard sound (an MP3 or Ogg file) at this volume.
+    PlaySound { bytes: Vec<u8>, volume: f32 },
 }
 
 /// Our outgoing Go Live stream: a second voice connection that carries video.
@@ -108,6 +122,10 @@ pub fn devices() -> (Vec<String>, Vec<String>) {
 struct Shared {
     /// Speaker frames at the output device's rate (stereo).
     out: Mutex<VecDeque<[f32; 2]>>,
+    /// Sound of a stream being watched, mixed in on top.
+    out_stream: Mutex<VecDeque<[f32; 2]>>,
+    /// Soundboard sounds, mixed in as well.
+    out_fx: Mutex<VecDeque<[f32; 2]>>,
     out_rate: AtomicU32,
     /// Mic samples, 48 kHz interleaved stereo.
     mic: Mutex<VecDeque<f32>>,
@@ -125,6 +143,8 @@ impl Shared {
     fn new(prefs: VoiceSettings) -> Self {
         Shared {
             out: Mutex::new(VecDeque::new()),
+            out_stream: Mutex::new(VecDeque::new()),
+            out_fx: Mutex::new(VecDeque::new()),
             out_rate: AtomicU32::new(RATE),
             mic: Mutex::new(VecDeque::new()),
             mic_cv: Condvar::new(),
@@ -207,6 +227,32 @@ fn pick(devs: Option<Vec<cpal::Device>>, want: &str, default: Option<cpal::Devic
     default
 }
 
+/// Background-noise removal for the mic (RNNoise), one 10 ms block at a time.
+pub struct Denoiser {
+    state: Box<nnnoiseless::DenoiseState<'static>>,
+    pending: Vec<f32>,
+    block: Vec<f32>,
+}
+
+impl Denoiser {
+    pub fn new() -> Self {
+        Denoiser { state: nnnoiseless::DenoiseState::new(), pending: Vec::with_capacity(nnnoiseless::DenoiseState::FRAME_SIZE), block: vec![0.0; nnnoiseless::DenoiseState::FRAME_SIZE] }
+    }
+
+    /// Take one 48 kHz sample (-1..1); `out` gets cleaned samples whenever a block is full.
+    pub fn push(&mut self, sample: f32, out: &mut impl FnMut(f32)) {
+        // The library works in 16-bit sample units.
+        self.pending.push(sample * 32768.0);
+        if self.pending.len() == nnnoiseless::DenoiseState::FRAME_SIZE {
+            self.state.process_frame(&mut self.block, &self.pending);
+            self.pending.clear();
+            for s in &self.block {
+                out((s / 32768.0).clamp(-1.0, 1.0));
+            }
+        }
+    }
+}
+
 fn input_stream<T>(dev: &cpal::Device, cfg: cpal::StreamConfig, sh: Arc<Shared>) -> Result<cpal::Stream, String>
 where
     T: SizedSample,
@@ -215,10 +261,16 @@ where
     let ch = cfg.channels.max(1) as usize;
     let mut rs = Resampler::new(cfg.sample_rate, RATE);
     let mut frames: Vec<[f32; 2]> = Vec::new();
+    let mut denoise: Option<Denoiser> = None;
     dev.build_input_stream::<T, _, _>(
         cfg,
         move |data: &[T], _| {
-            let gain = sh.prefs.lock().map(|p| p.input_volume).unwrap_or(1.0);
+            let (gain, clean) = sh.prefs.lock().map(|p| (p.input_volume, p.noise_suppression)).unwrap_or((1.0, false));
+            if !clean {
+                denoise = None;
+            } else if denoise.is_none() {
+                denoise = Some(Denoiser::new());
+            }
             frames.clear();
             for f in data.chunks(ch) {
                 let l = f32::from_sample(f[0]) * gain;
@@ -228,9 +280,15 @@ where
             let db = db_of(frames.iter().map(|f| (f[0] + f[1]) * 0.5));
             sh.mic_db.store(db.to_bits(), Ordering::Relaxed);
             let Ok(mut q) = sh.mic.lock() else { return };
-            rs.run(&frames, &mut |f| {
-                q.push_back(f[0].clamp(-1.0, 1.0));
-                q.push_back(f[1].clamp(-1.0, 1.0));
+            rs.run(&frames, &mut |f| match &mut denoise {
+                Some(d) => d.push((f[0] + f[1]) * 0.5, &mut |s| {
+                    q.push_back(s);
+                    q.push_back(s);
+                }),
+                None => {
+                    q.push_back(f[0].clamp(-1.0, 1.0));
+                    q.push_back(f[1].clamp(-1.0, 1.0));
+                }
             });
             let cap = RATE as usize * 2 * MAX_QUEUE_MS / 1000;
             while q.len() > cap {
@@ -255,8 +313,11 @@ where
         cfg,
         move |data: &mut [T], _| {
             let mut q = sh.out.lock().ok();
+            let mut q2 = sh.out_stream.lock().ok();
+            let mut q3 = sh.out_fx.lock().ok();
             for f in data.chunks_mut(ch) {
-                let [l, r] = q.as_mut().and_then(|q| q.pop_front()).unwrap_or([0.0; 2]);
+                let voices = mix_frames(q.as_mut().and_then(|q| q.pop_front()), q2.as_mut().and_then(|q| q.pop_front()));
+                let [l, r] = mix_frames(Some(voices), q3.as_mut().and_then(|q| q.pop_front()));
                 if ch == 1 {
                     f[0] = T::from_sample((l + r) * 0.5);
                 } else {
@@ -396,8 +457,57 @@ struct RxState {
     mix: Vec<[f32; 2]>,
 }
 
+/// Decode a short sound file (MP3, Ogg Vorbis or WAV) to stereo frames and their sample rate.
+pub fn decode_sound(bytes: &[u8]) -> Option<(u32, Vec<[f32; 2]>)> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::io::MediaSourceStream;
+    let source = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes.to_vec())), Default::default());
+    let probed = symphonia::default::get_probe().format(&Default::default(), source, &Default::default(), &Default::default()).ok()?;
+    let mut format = probed.format;
+    let track = format.default_track()?.clone();
+    let mut decoder = symphonia::default::get_codecs().make(&track.codec_params, &Default::default()).ok()?;
+    let (mut rate, mut out) = (0u32, Vec::new());
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != track.id {
+            continue;
+        }
+        let Ok(decoded) = decoder.decode(&packet) else { continue };
+        let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1);
+        rate = spec.rate;
+        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        buf.copy_interleaved_ref(decoded);
+        out.extend(buf.samples().chunks_exact(channels).map(|f| [f[0], if channels > 1 { f[1] } else { f[0] }]));
+        // A soundboard sound is a few seconds; stop a file that isn't.
+        if out.len() > rate as usize * 30 {
+            break;
+        }
+    }
+    (rate > 0 && !out.is_empty()).then_some((rate, out))
+}
+
+/// Two sources of sound on one speaker: add them, and keep the sum in range.
+fn mix_frames(a: Option<[f32; 2]>, b: Option<[f32; 2]>) -> [f32; 2] {
+    let (a, b) = (a.unwrap_or([0.0; 2]), b.unwrap_or([0.0; 2]));
+    [(a[0] + b[0]).clamp(-1.0, 1.0), (a[1] + b[1]).clamp(-1.0, 1.0)]
+}
+
+/// Is this key held right now, anywhere on the computer?
+#[cfg(windows)]
+fn key_down(vk: u32) -> bool {
+    // SAFETY: GetAsyncKeyState takes any key code and only reads keyboard state.
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
+}
+
+#[cfg(not(windows))]
+fn key_down(_vk: u32) -> bool {
+    false
+}
+
 #[derive(Clone)]
 struct Receiver {
+    /// Plays a watched stream's sound instead of the call's voices.
+    stream: bool,
     sh: Arc<Shared>,
     emit: Emit,
     st: Arc<Mutex<RxState>>,
@@ -410,6 +520,12 @@ struct Receiver {
 impl EventHandler for Receiver {
     async fn act(&self, ctx: &EventContext<'_>) -> Option<SbEvent> {
         if self.epoch.load(Ordering::Relaxed) != self.my_gen {
+            return None;
+        }
+        if self.stream {
+            if let EventContext::VoiceTick(t) = ctx {
+                self.tick(t);
+            }
             return None;
         }
         match ctx {
@@ -445,7 +561,7 @@ impl Receiver {
         st.mix.resize(960, [0.0; 2]);
         for (ssrc, data) in &t.speaking {
             let Some(pcm) = &data.decoded_voice else { continue };
-            let user = users.get(ssrc);
+            let user = if self.stream { None } else { users.get(ssrc) };
             let vol = prefs.0 * user.and_then(|u| prefs.1.get(u)).copied().unwrap_or(1.0);
             let db = db_of(pcm.iter().map(|s| *s as f32 / 32768.0));
             if db > -55.0 {
@@ -485,7 +601,7 @@ impl Receiver {
             st.resampler = Resampler::new(RATE, rate);
             st.resampler_rate = rate;
         }
-        let Ok(mut q) = self.sh.out.lock() else { return };
+        let Ok(mut q) = (if self.stream { &self.sh.out_stream } else { &self.sh.out }).lock() else { return };
         let mix = std::mem::take(&mut st.mix);
         st.resampler.run(&mix, &mut |f| q.push_back([f[0].clamp(-1.0, 1.0), f[1].clamp(-1.0, 1.0)]));
         st.mix = mix;
@@ -513,6 +629,8 @@ struct Target {
 }
 
 struct Call {
+    cam_slot: Arc<Mutex<Option<songbird::driver::video::VideoSender>>>,
+    camera: Option<crate::screen::StreamHandle>,
     driver: Driver,
     mic_track: Option<TrackHandle>,
     audio: Option<std::thread::JoinHandle<()>>,
@@ -528,6 +646,7 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
     let mut target: Option<Target> = None;
     let mut call: Option<Call> = None;
     let mut stream = Stream::default();
+    let mut watch = Stream::default();
     let mut gate_open = false;
     let mut last_loud = Instant::now() - GATE_HOLD;
     let mut me_speaking = false;
@@ -537,6 +656,9 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
     let hang_up = |call: &mut Option<Call>, sh: &Arc<Shared>, epoch: &Arc<AtomicU32>| {
         epoch.fetch_add(1, Ordering::Relaxed);
         if let Some(mut c) = call.take() {
+            if let Some(cam) = c.camera.take() {
+                cam.stop();
+            }
             c.driver.leave();
             sh.stop_audio.store(true, Ordering::Relaxed);
             if let Some(a) = c.audio.take() {
@@ -582,7 +704,45 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
                         emit(VoiceEvent::Streaming(false));
                     }
                 }
+                VoiceCmd::WatchCreate { rtc_server_id, rtc_channel_id } => {
+                    watch.end();
+                    watch.rtc_server_id = Some(rtc_server_id);
+                    watch.rtc_channel_id = rtc_channel_id;
+                }
+                VoiceCmd::WatchServer { token, endpoint } => {
+                    watch.token = Some(token);
+                    watch.endpoint = endpoint;
+                }
+                VoiceCmd::WatchEnd => {
+                    watch.end();
+                    emit(VoiceEvent::WatchEnded);
+                }
+                VoiceCmd::Camera(on) => {
+                    if let Some(c) = &mut call {
+                        if let Some(cam) = c.camera.take() {
+                            cam.stop();
+                        }
+                        let allowed = sh.prefs.lock().map(|p| p.video).unwrap_or(true);
+                        if on && !allowed {
+                            emit(VoiceEvent::Notice("Video is turned off in Voice & Video settings.".into()));
+                            emit(VoiceEvent::Camera(false));
+                        } else if on {
+                            let name = sh.prefs.lock().map(|p| p.camera.clone()).unwrap_or_default();
+                            c.camera = Some(crate::screen::start_with(
+                                c.cam_slot.clone(),
+                                emit.clone(),
+                                crate::camera::source(name),
+                                crate::camera::QUALITY,
+                                false,
+                            ));
+                            emit(VoiceEvent::Camera(true));
+                        } else {
+                            emit(VoiceEvent::Camera(false));
+                        }
+                    }
+                }
                 VoiceCmd::Leave => {
+                    watch.end();
                     if stream.driver.is_some() {
                         stream.end();
                         emit(VoiceEvent::Streaming(false));
@@ -590,6 +750,23 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
                     hang_up(&mut call, &sh, &epoch);
                     if target.take().is_some() {
                         emit(VoiceEvent::Status(VoiceStatus::Disconnected));
+                    }
+                }
+                VoiceCmd::PlaySound { bytes, volume } => {
+                    // Only while in a call and not deafened.
+                    if call.is_some() && !sh.deaf.load(Ordering::Relaxed) {
+                        if let Some((rate, frames)) = decode_sound(&bytes) {
+                            let vol = volume * sh.prefs.lock().map(|p| p.output_volume).unwrap_or(1.0);
+                            let out_rate = sh.out_rate.load(Ordering::Relaxed);
+                            if let Ok(mut q) = sh.out_fx.lock() {
+                                Resampler::new(rate, out_rate).run(&frames, &mut |f| q.push_back([f[0] * vol, f[1] * vol]));
+                                // Never queue more than 15 seconds of sounds.
+                                let cap = out_rate as usize * 15;
+                                while q.len() > cap {
+                                    q.pop_front();
+                                }
+                            }
+                        }
                     }
                 }
                 VoiceCmd::Mute(m) => {
@@ -631,6 +808,7 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
                 VoiceCmd::StateUpdate { session_id, channel_id } => {
                     match channel_id {
                         None => {
+                            watch.end();
                             if stream.driver.is_some() {
                                 stream.end();
                                 emit(VoiceEvent::Streaming(false));
@@ -684,6 +862,8 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
                             // Streams use the RTC server id minus one as the DAVE group.
                             dave_group_id: Some(srv.get() - 1),
                             slot: slot.clone(),
+                            frames: None,
+                            kind: "screen",
                         };
                         let mut driver = Driver::new(Config::default().video(video));
                         let fut = driver.connect(info);
@@ -699,6 +879,71 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
                         });
                         stream.capture = Some(crate::screen::start(slot, emit.clone()));
                         stream.driver = Some(driver);
+                    }
+                }
+            }
+
+            // The same kind of connection for a stream we want to watch, receiving only.
+            if watch.driver.is_none() {
+                if let (Some(t), Some(server), Some(tok), Some(ep)) =
+                    (&target, &watch.rtc_server_id, &watch.token, &watch.endpoint)
+                {
+                    let ids = (
+                        nz(server),
+                        nz(watch.rtc_channel_id.as_deref().unwrap_or(&t.channel_id)),
+                        nz(&t.user_id),
+                        t.session_id.clone(),
+                    );
+                    if let (Some(srv), Some(ch), Some(u), Some(session)) = ids {
+                        let info = ConnectionInfo {
+                            channel_id: ChannelId(ch),
+                            endpoint: ep.clone(),
+                            guild_id: GuildId(srv),
+                            session_id: session,
+                            token: tok.clone(),
+                            user_id: UserId(u),
+                        };
+                        let slot: Arc<Mutex<Option<songbird::driver::video::VideoSender>>> = Arc::new(Mutex::new(None));
+                        let (ftx, frx) = std::sync::mpsc::channel();
+                        let video = songbird::driver::video::VideoConfig {
+                            dave_group_id: Some(srv.get() - 1),
+                            slot: slot.clone(),
+                            frames: Some(ftx),
+                            kind: "screen",
+                        };
+                        let config = Config::default().decode_mode(DecodeMode::Decode(DecodeConfig::new(Channels::Stereo, SampleRate::Hz48000))).video(video);
+                        let mut driver = Driver::new(config);
+                        let sound = Receiver {
+                            stream: true,
+                            sh: sh.clone(),
+                            emit: emit.clone(),
+                            st: Arc::new(Mutex::new(RxState { resampler: Resampler::new(RATE, RATE), resampler_rate: RATE, last_loud: HashMap::new(), speaking: HashSet::new(), mix: Vec::new() })),
+                            epoch: Arc::new(AtomicU32::new(0)),
+                            my_gen: 0,
+                        };
+                        driver.add_global_event(SbEvent::Core(CoreEvent::VoiceTick), sound);
+                        let fut = driver.connect(info);
+                        let emit2 = emit.clone();
+                        tokio::spawn(async move {
+                            match fut.await {
+                                Ok(()) => {
+                                    // Say we send no video ourselves and want everything on offer.
+                                    if let Some(tx) = slot.lock().ok().and_then(|mut s| s.take()) {
+                                        tx.announce(false, 0, 0, 0, 0);
+                                        tx.send_json(r#"{"op":15,"d":{"any":100}}"#.to_owned());
+                                    }
+                                }
+                                Err(e) => {
+                                    emit2(VoiceEvent::Notice(format!("Couldn't open the stream: {e}")));
+                                    emit2(VoiceEvent::WatchEnded);
+                                }
+                            }
+                        });
+                        let emit3 = emit.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("ferrocord-watch".into())
+                            .spawn(move || crate::video::decode_loop(frx, "stream", emit3));
+                        watch.driver = Some(driver);
                     }
                 }
             }
@@ -725,10 +970,25 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
                             };
                             if call.is_none() {
                                 let my_gen = epoch.fetch_add(1, Ordering::Relaxed) + 1;
-                                let config = Config::default()
+                                let mut config = Config::default()
                                     .decode_mode(DecodeMode::Decode(DecodeConfig::new(Channels::Stereo, SampleRate::Hz48000)));
+                                let cam_slot = Arc::new(Mutex::new(None));
+                                if sh.prefs.lock().map(|p| p.video).unwrap_or(true) {
+                                    let (ftx, frx) = std::sync::mpsc::channel();
+                                    config = config.video(songbird::driver::video::VideoConfig {
+                                        dave_group_id: None,
+                                        slot: cam_slot.clone(),
+                                        frames: Some(ftx),
+                                        kind: "video",
+                                    });
+                                    let emit3 = emit.clone();
+                                    let _ = std::thread::Builder::new()
+                                        .name("ferrocord-cameras".into())
+                                        .spawn(move || crate::video::decode_loop(frx, "camera", emit3));
+                                }
                                 let mut driver = Driver::new(config);
                                 let rx_h = Receiver {
+                                    stream: false,
                                     sh: sh.clone(),
                                     emit: emit.clone(),
                                     st: Arc::new(Mutex::new(RxState {
@@ -756,14 +1016,23 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
                                 let _ = track.pause();
                                 gate_open = false;
                                 driver.mute(sh.muted.load(Ordering::Relaxed) || sh.deaf.load(Ordering::Relaxed));
-                                call = Some(Call { driver, mic_track: Some(track), audio: Some(audio) });
+                                call = Some(Call { cam_slot, camera: None, driver, mic_track: Some(track), audio: Some(audio) });
                             }
                             if let Some(c) = &mut call {
                                 let fut = c.driver.connect(info);
                                 let emit = emit.clone();
+                                let cams = c.cam_slot.clone();
                                 tokio::spawn(async move {
                                     match fut.await {
-                                        Ok(()) => emit(VoiceEvent::Status(VoiceStatus::Connected)),
+                                        Ok(()) => {
+                                            // Ask for everyone's camera video.
+                                            if let Ok(slot) = cams.lock() {
+                                                if let Some(tx) = slot.as_ref() {
+                                                    tx.send_json(r#"{"op":15,"d":{"any":100}}"#.to_owned());
+                                                }
+                                            }
+                                            emit(VoiceEvent::Status(VoiceStatus::Connected))
+                                        }
                                         Err(e) => emit(VoiceEvent::Status(VoiceStatus::Failed(format!(
                                             "Couldn't connect to voice: {e}"
                                         )))),
@@ -784,10 +1053,14 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
             }
             continue;
         };
-        let threshold = sh.prefs.lock().map(|p| p.sensitivity_db).unwrap_or(-50.0);
+        let (threshold, ptt) = sh.prefs.lock().map(|p| (p.sensitivity_db, p.ptt.then_some(p.ptt_key))).unwrap_or((-50.0, None));
         let silenced = sh.muted.load(Ordering::Relaxed) || sh.deaf.load(Ordering::Relaxed);
         let now = Instant::now();
-        if !silenced && sh.mic_db() > threshold {
+        let talking = match ptt {
+            Some(key) => key_down(key),
+            None => sh.mic_db() > threshold,
+        };
+        if !silenced && talking {
             last_loud = now;
         }
         let want_open = !silenced && now.duration_since(last_loud) < GATE_HOLD;
@@ -814,6 +1087,7 @@ pub async fn run(mut rx: UnboundedReceiver<VoiceCmd>, prefs: VoiceSettings, emit
         }
     }
     stream.end();
+    watch.end();
     hang_up(&mut call, &sh, &epoch);
 }
 
@@ -861,5 +1135,71 @@ mod tests {
     fn upsampling_keeps_length_ratio() {
         let out = resample(48_000, 96_000, 10, 480);
         assert!((out.len() as i64 - 9_600).abs() <= 2, "got {}", out.len());
+    }
+}
+
+#[cfg(test)]
+mod mix_tests {
+    use super::mix_frames;
+
+    #[test]
+    fn a_sound_file_is_decoded_to_stereo_frames() {
+        // A 16-bit mono WAV, 8 kHz, 100 samples.
+        let n = 100u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + n * 2).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(n * 2).to_le_bytes());
+        for i in 0..n {
+            wav.extend_from_slice(&(if i % 2 == 0 { 16384i16 } else { -16384 }).to_le_bytes());
+        }
+        let (rate, frames) = super::decode_sound(&wav).unwrap();
+        assert_eq!((rate, frames.len()), (8000, 100));
+        assert!((frames[0][0] - 0.5).abs() < 0.01 && frames[0][0] == frames[0][1]);
+        assert!(super::decode_sound(b"not a sound").is_none());
+    }
+
+    #[test]
+    fn noise_suppression_quietens_hiss_and_keeps_its_timing() {
+        let mut d = super::Denoiser::new();
+        // Steady pseudo-random hiss, about -26 dBFS.
+        let mut seed = 12345u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32 / 8388608.0 - 1.0) * 0.05
+        };
+        let (mut n_in, mut n_out, mut e_in, mut e_out) = (0usize, 0usize, 0.0f64, 0.0f64);
+        for i in 0..48000 {
+            let s = noise();
+            // Judge the second half, once it has settled.
+            if i >= 24000 {
+                e_in += (s * s) as f64;
+            }
+            n_in += 1;
+            d.push(s, &mut |o| {
+                if n_out >= 24000 {
+                    e_out += (o * o) as f64;
+                }
+                n_out += 1;
+            });
+        }
+        assert_eq!(n_in, n_out);
+        assert!(e_out < e_in * 0.5, "hiss energy {e_in} only fell to {e_out}");
+    }
+
+    #[test]
+    fn two_sounds_add_and_stay_in_range() {
+        assert_eq!(mix_frames(None, None), [0.0, 0.0]);
+        assert_eq!(mix_frames(Some([0.25, -0.25]), Some([0.5, 0.0])), [0.75, -0.25]);
+        assert_eq!(mix_frames(Some([0.9, -0.9]), Some([0.9, -0.9])), [1.0, -1.0]);
     }
 }

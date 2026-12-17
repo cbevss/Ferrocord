@@ -104,6 +104,11 @@ pub fn irc_color(id: &str) -> Color32 {
     egui::ecolor::Hsva::from(egui::ecolor::HsvaGamma { h: hue, s: 0.55, v: light + 0.15, a: 1.0 }).into()
 }
 
+/// Discord's see-through grey, used for hovers, pills and quiet buttons.
+pub fn tint(alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(0x97, 0x97, 0x9f, (alpha * 255.0).round() as u8)
+}
+
 pub fn status_color(status: &str) -> Color32 {
     let pal = p();
     match status {
@@ -225,11 +230,11 @@ pub fn format_stamp(ts: &str) -> String {
     let today = chrono::Local::now().date_naive();
     let time = t.format("%-I:%M %p");
     if t.date_naive() == today {
-        format!("Today at {time}")
+        time.to_string()
     } else if Some(t.date_naive()) == today.pred_opt() {
         format!("Yesterday at {time}")
     } else {
-        format!("{} {time}", t.format("%m/%d/%Y"))
+        format!("{}, {time}", t.format("%-m/%-d/%y"))
     }
 }
 
@@ -238,7 +243,7 @@ pub fn short_time(ts: &str) -> String {
 }
 
 pub fn long_date(ts: &str) -> String {
-    parse_time(ts).map(|t| t.format("%b %-d, %Y").to_string()).unwrap_or_default()
+    parse_time(ts).map(|t| t.format("%B %-d, %Y").to_string()).unwrap_or_default()
 }
 
 /// "in 3 days" / "2 hours ago". `floor` = DontRoundMyTimestamps.
@@ -389,7 +394,6 @@ pub fn icon_button_bg(ui: &mut Ui, icon: Icon, size: f32, tip: &str, color: Opti
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
-/// Discord-style on/off switch.
 /// Discord-style checkbox: a rounded square that fills with the accent colour.
 pub fn check(ui: &mut Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -> Response {
     let pal = p();
@@ -414,6 +418,7 @@ pub fn check(ui: &mut Ui, on: &mut bool, text: impl Into<egui::WidgetText>) -> R
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// Discord-style on/off switch.
 pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
     let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 24.0), Sense::click());
     if resp.clicked() {
@@ -436,10 +441,108 @@ pub fn button(ui: &mut Ui, text: &str, fill: Color32, min_w: f32) -> Response {
     let w = text_width(ui.ctx(), text, fm(14.0)) + 32.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w.max(min_w), 32.0), Sense::click());
     let col = if resp.hovered() { fill.gamma_multiply(0.85) } else { fill };
-    ui.painter().rect_filled(rect, 4.0, col);
+    ui.painter().rect_filled(rect, 8.0, col);
+    if fill == p().input {
+        ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, p().border), egui::StrokeKind::Inside);
+    }
     let fg = if fill == Color32::TRANSPARENT || fill == p().input { p().header } else { Color32::WHITE };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, fm(14.0), fg);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A button as wide as its window, 40 high.
+pub fn wide_button(ui: &mut Ui, text: &str, fill: Color32, width: f32, on: bool) -> Response {
+    let pal = p();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 40.0), if on { Sense::click() } else { Sense::hover() });
+    let plain = fill == pal.input || fill == Color32::TRANSPARENT;
+    let col = if !on { fill.gamma_multiply(0.5) } else if resp.hovered() && plain { pal.hover } else if resp.hovered() { fill.gamma_multiply(0.85) } else { fill };
+    ui.painter().rect_filled(rect, 8.0, col);
+    if fill == pal.input {
+        ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+    }
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, fm(16.0), if plain { pal.header } else { Color32::WHITE });
+    if on { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
+/// Equal buttons filling one row. Gives the index of the clicked one.
+pub fn button_row(ui: &mut Ui, width: f32, buttons: &[(&str, Color32)]) -> Option<usize> {
+    let mut out = None;
+    let w = (width - 8.0 * (buttons.len() as f32 - 1.0)) / buttons.len() as f32;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        for (i, (label, fill)) in buttons.iter().enumerate() {
+            if wide_button(ui, label, *fill, w, true).clicked() {
+                out = Some(i);
+            }
+        }
+    });
+    out
+}
+
+/// Label above a form field, with a red star when it must be filled in.
+pub fn form_label(ui: &mut Ui, text: &str, required: bool) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(egui::RichText::new(text).font(fm(16.0)).color(p().header));
+        if required {
+            ui.label(egui::RichText::new("*").font(fm(16.0)).color(p().red));
+        }
+    });
+    ui.add_space(8.0);
+}
+
+/// One-line text box with Discord's form look.
+pub fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    let pal = p();
+    let frame = egui::Frame::new().fill(pal.input).corner_radius(8).stroke(Stroke::new(1.0, pal.border)).inner_margin(egui::Margin::symmetric(11, 9));
+    let te = egui::TextEdit::singleline(text).font(f(16.0)).desired_width(width - 24.0).frame(frame);
+    ui.add(te.hint_text(egui::RichText::new(hint).color(pal.muted).font(f(16.0))))
+}
+
+/// Text box with a magnifying glass, and a clear button once there's text.
+pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    let pal = p();
+    let (r, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+    ui.painter().rect_filled(r, 8.0, pal.input);
+    ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), Vec2::splat(18.0)), Icon::Search, pal.secondary);
+    let inner = Rect::from_min_max(pos2(r.left() + 36.0, r.top()), pos2(r.right() - 34.0, r.bottom()));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let te = egui::TextEdit::singleline(text).font(f(16.0)).desired_width(inner.width()).frame(egui::Frame::NONE).margin(egui::Margin::ZERO);
+    let mut resp = child.add(te.hint_text(egui::RichText::new(hint).color(pal.muted).font(f(16.0))));
+    if !text.is_empty() {
+        let cr = Rect::from_center_size(pos2(r.right() - 20.0, r.center().y), Vec2::splat(24.0));
+        let clear = ui.interact(cr, resp.id.with("clear"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        icons::paint(ui.painter(), cr.shrink(4.0), Icon::Close, if clear.hovered() { pal.header } else { pal.secondary });
+        if clear.clicked() {
+            text.clear();
+            resp.mark_changed();
+        }
+    }
     resp
+}
+
+/// 12345 as "12,345".
+pub fn commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "3h ago", "2d ago": how forum posts and threads show their last activity.
+pub fn ago(ms: i64) -> String {
+    let s = (chrono::Utc::now().timestamp_millis() - ms).max(0) / 1000;
+    let units = [(31_536_000, "y"), (2_592_000, "mo"), (86_400, "d"), (3_600, "h"), (60, "m")];
+    match units.iter().find(|(size, _)| s >= *size) {
+        Some((size, name)) => format!("{}{name} ago", s / size),
+        None => "Just now".to_owned(),
+    }
 }
 
 /// Uppercase section label ("TEXT CHANNELS", "ONLINE — 4").

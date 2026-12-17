@@ -1,11 +1,13 @@
 //! Menus, the profile popout, dialogs, the emoji picker and the oneko cat.
 
 use super::chat::message_link;
-use super::client::{Action, Client, Modal, PickerTarget, SettingsPage};
+use super::client::{Action, Client, Modal, PickerTab, PickerTarget, SettingsPage};
+use super::net::Do;
+use super::servers::{Confirm, CreateChannel, EditThread};
 use super::icons::{self, Icon};
 use super::markup::{self, Cx};
 use super::widgets::*;
-use crate::backend::Command;
+use crate::backend::{Command, Done, Method};
 use crate::model::*;
 use crate::settings::ReverseSearchEngine;
 use crate::theme::p;
@@ -18,49 +20,75 @@ use std::time::{Duration, Instant};
 // Menu building blocks
 // ---------------------------------------------------------------------------
 
-/// A Discord-style menu row. Returns true when clicked.
-pub fn menu_item(ui: &mut Ui, label: &str, icon: Option<Icon>, danger: bool) -> bool {
+/// Text colour for things that delete or leave.
+const DANGER: Color32 = Color32::from_rgb(0xf2, 0x3f, 0x43);
+
+fn menu_row(ui: &mut Ui, danger: bool) -> (Rect, egui::Response, Color32) {
     let pal = p();
-    ui.set_min_width(200.0);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(200.0), 32.0), Sense::click());
+    ui.set_max_width(ui.available_width().clamp(204.0, 240.0));
+    let w = ui.available_width().max(204.0);
+    ui.set_min_width(204.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
     let hov = resp.hovered();
     if hov {
-        ui.painter().rect_filled(r, 2.0, if danger { pal.red } else { pal.accent });
-    }
-    let fg = if hov { Color32::WHITE } else if danger { pal.red } else { pal.text };
-    ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, label, fm(14.0), fg);
-    if let Some(ic) = icon {
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), Vec2::splat(18.0)), ic, fg);
-    }
-    if hov {
+        ui.painter().rect_filled(r, 4.0, if danger { DANGER.gamma_multiply(0.12) } else { pal.hover });
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let fg = if danger { DANGER } else if hov { pal.header } else { pal.text };
+    (r, resp, fg)
+}
+
+/// A Discord-style menu row. Returns true when clicked.
+pub fn menu_item(ui: &mut Ui, label: &str, icon: Option<Icon>, danger: bool) -> bool {
+    let (r, resp, fg) = menu_row(ui, danger);
+    text_fit(ui.painter(), pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, label, fm(14.0), fg, r.width() - 44.0);
+    if let Some(ic) = icon {
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), Vec2::splat(20.0)), ic, fg);
     }
     resp.clicked()
 }
 
+/// A row with round "pick one" markers, and an optional second line.
+pub fn menu_radio(ui: &mut Ui, label: &str, sub: Option<&str>, on: bool) -> bool {
+    let pal = p();
+    let (r, resp, fg) = menu_row(ui, false);
+    let dy = if sub.is_some() { 7.0 } else { 0.0 };
+    text_fit(ui.painter(), pos2(r.left() + 8.0, r.center().y - dy), Align2::LEFT_CENTER, label, fm(14.0), fg, r.width() - 44.0);
+    if let Some(s) = sub {
+        text_fit(ui.painter(), pos2(r.left() + 8.0, r.center().y + 8.0), Align2::LEFT_CENTER, s, f(12.0), pal.muted, r.width() - 44.0);
+    }
+    let at = pos2(r.right() - 18.0, r.center().y);
+    ui.painter().circle_stroke(at, if on { 6.5 } else { 8.5 }, Stroke::new(if on { 5.0 } else { 1.5 }, if on { pal.accent } else { fg }));
+    resp.clicked()
+}
+
+/// A row that opens another menu beside it.
+pub fn submenu(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    let (r, resp, fg) = menu_row(ui, false);
+    text_fit(ui.painter(), pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, label, fm(14.0), fg, r.width() - 44.0);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), Vec2::splat(16.0)), Icon::ChevronRight, fg);
+    egui::containers::menu::SubMenu::new().show(ui, &resp, add);
+}
+
 pub fn menu_check(ui: &mut Ui, label: &str, on: bool) -> bool {
     let pal = p();
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(200.0), 32.0), Sense::click());
-    let hov = resp.hovered();
-    if hov {
-        ui.painter().rect_filled(r, 2.0, pal.accent);
-    }
-    let fg = if hov { Color32::WHITE } else { pal.text };
-    ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, label, fm(14.0), fg);
-    let b = Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), Vec2::splat(18.0));
+    let (r, resp, fg) = menu_row(ui, false);
+    text_fit(ui.painter(), pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, label, fm(14.0), fg, r.width() - 44.0);
+    let b = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), Vec2::splat(18.0));
     if on {
-        ui.painter().rect_filled(b, 3.0, if hov { Color32::WHITE } else { pal.accent });
-        icons::paint(ui.painter(), b.shrink(3.0), Icon::Check, if hov { pal.accent } else { Color32::WHITE });
+        ui.painter().rect_filled(b, 4.0, pal.accent);
+        icons::paint(ui.painter(), b.shrink(3.0), Icon::Check, Color32::WHITE);
     } else {
-        ui.painter().rect_stroke(b, 3.0, Stroke::new(1.5, fg), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(b, 4.0, Stroke::new(1.5, fg), egui::StrokeKind::Inside);
     }
     resp.clicked()
 }
 
 pub fn menu_sep(ui: &mut Ui) {
     let pal = p();
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.0), Sense::hover());
-    ui.painter().line_segment([pos2(r.left() + 8.0, r.center().y), pos2(r.right() - 8.0, r.center().y)], Stroke::new(1.0, pal.divider));
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::hover());
+    ui.painter().line_segment([pos2(r.left() + 8.0, r.center().y), pos2(r.right() - 8.0, r.center().y)], Stroke::new(1.0, pal.border));
 }
 
 macro_rules! item {
@@ -97,12 +125,27 @@ pub fn message_menu(ui: &mut Ui, c: &Client, m: &Message, acts: &mut Vec<Action>
     });
     menu_sep(ui);
     item!(ui, "Add Reaction", Some(Icon::AddReaction), false, {
-        acts.push(Action::OpenEmojiPicker { target: PickerTarget::Reaction, message: Some((m.channel_id.clone(), m.id.clone())), anchor: ui.min_rect().left_top() });
+        acts.push(Action::OpenEmojiPicker { target: PickerTarget::Reaction, tab: PickerTab::Emoji, message: Some((m.channel_id.clone(), m.id.clone())), anchor: ui.min_rect().left_top() });
     });
     if own && m.kind == 0 {
         item!(ui, "Edit Message", Some(Icon::Pencil), false, { acts.push(Action::StartEdit(m.clone())); });
     }
-    item!(ui, "Reply", Some(Icon::Reply), false, { acts.push(Action::Reply(m.clone())); });
+    let ch = c.find_channel(&m.channel_id);
+    let perms = ch.map(|ch| c.perms(ch)).unwrap_or(0);
+    if ch.is_none_or(|ch| c.can_send(ch)) {
+        item!(ui, "Reply", Some(Icon::Reply), false, { acts.push(Action::Reply(m.clone())); });
+    }
+    if let Some(ch) = ch.filter(|ch| matches!(ch.kind, CH_TEXT | CH_ANNOUNCEMENT) && m.thread.is_none() && perms & CREATE_PUBLIC_THREADS != 0) {
+        item!(ui, "Create Thread", Some(Icon::Thread), false, {
+            acts.push(Action::Do(Do::NewThread { parent: ch.id.clone(), message: Some(Box::new(m.clone())) }));
+        });
+    }
+    if m.guild_id.is_none() || perms & (PIN_MESSAGES | MANAGE_MESSAGES) != 0 {
+        item!(ui, if m.pinned { "Unpin Message" } else { "Pin Message" }, Some(Icon::Pin), false, {
+            let ask = !ui.input(|i| i.modifiers.shift);
+            acts.push(pin_toggle(m, ask));
+        });
+    }
     if c.on("QuickMention") {
         item!(ui, "Mention Author", Some(Icon::At), false, { acts.push(Action::Mention(m.author.id.clone())); });
     }
@@ -113,9 +156,7 @@ pub fn message_menu(ui: &mut Ui, c: &Client, m: &Message, acts: &mut Vec<Action>
         let label = if c.translations.contains_key(&m.id) { "Hide Translation" } else { "Translate" };
         item!(ui, label, Some(Icon::Translate), false, { acts.push(Action::Translate(m.clone())); });
     }
-    item!(ui, "Mark Unread", None, false, {
-        acts.push(Action::Toast("Marking messages unread isn't built yet.".into()));
-    });
+    item!(ui, "Mark Unread", Some(Icon::Message), false, { acts.push(Action::Do(Do::MarkUnread(Box::new(m.clone())))); });
     item!(ui, "Copy Message Link", Some(Icon::Link), false, { acts.push(Action::Copy(message_link(m), "message link")); });
     if c.on("ViewRaw") {
         item!(ui, "View Raw", Some(Icon::File), false, { acts.push(Action::ViewRaw(m.clone())); });
@@ -145,7 +186,21 @@ pub fn message_menu(ui: &mut Ui, c: &Client, m: &Message, acts: &mut Vec<Action>
         });
     }
     menu_sep(ui);
-    item!(ui, "Copy Message ID", Some(Icon::Copy), false, { acts.push(Action::Copy(m.id.clone(), "message ID")); });
+    if c.settings.extra.developer_mode { item!(ui, "Copy Message ID", Some(Icon::Copy), false, { acts.push(Action::Copy(m.id.clone(), "message ID")); }); }
+}
+
+/// Pin or unpin a message; asks first unless Shift is held.
+pub fn pin_toggle(m: &Message, ask: bool) -> Action {
+    let act = Do::Pin { channel_id: m.channel_id.clone(), message_id: m.id.clone(), pin: !m.pinned };
+    if !ask {
+        return Action::Do(act);
+    }
+    let (title, body, yes) = if m.pinned {
+        ("Unpin Message", "Are you sure you want to unpin this message?", "Unpin")
+    } else {
+        ("Pin Message", "Are you sure you want to pin this message to this channel?", "Pin")
+    };
+    Action::OpenModal(Modal::Confirm(Confirm { title: title.into(), body: body.into(), yes, danger: m.pinned, act: Some(act) }))
 }
 
 pub fn user_menu(ui: &mut Ui, c: &Client, u: &User, guild_id: Option<&str>, acts: &mut Vec<Action>) {
@@ -177,12 +232,47 @@ pub fn user_menu(ui: &mut Ui, c: &Client, u: &User, guild_id: Option<&str>, acts
             });
         }
     }
+    if u.id != c.me_id() {
+        menu_sep(ui);
+        let kind = c.relationships.iter().find(|r| r.user.id == u.id).map(|r| r.kind).unwrap_or(0);
+        let rel = format!("/users/@me/relationships/{}", u.id);
+        let name = c.display_name(u, None);
+        match kind {
+            1 => item!(ui, "Remove Friend", None, true, {
+                acts.push(Action::OpenModal(Modal::Confirm(Confirm {
+                    title: format!("Remove '{name}'"),
+                    body: format!("Are you sure you want to remove {name} from your friends?"),
+                    yes: "Remove Friend",
+                    danger: true,
+                    act: Some(Do::Rest { method: Method::Delete, path: rel.clone(), body: None, done: Done::Nothing }),
+                })));
+            }),
+            3 => item!(ui, "Accept Friend Request", None, false, { acts.push(Action::Relationship { user_id: u.id.clone(), accept: true }); }),
+            4 => item!(ui, "Cancel Friend Request", None, false, { acts.push(Action::Relationship { user_id: u.id.clone(), accept: false }); }),
+            2 => {}
+            _ if !u.bot => item!(ui, "Add Friend", None, false, { acts.push(Action::Relationship { user_id: u.id.clone(), accept: true }); }),
+            _ => {}
+        }
+        if kind == 2 {
+            item!(ui, "Unblock", None, false, { acts.push(Action::Relationship { user_id: u.id.clone(), accept: false }); });
+        } else {
+            item!(ui, "Block", None, true, {
+                acts.push(Action::OpenModal(Modal::Confirm(Confirm {
+                    title: format!("Block {name}?"),
+                    body: format!("{name} won't be able to message you, and their messages will be hidden. Blocking also removes them from your friends."),
+                    yes: "Block",
+                    danger: true,
+                    act: Some(Do::Rest { method: Method::Put, path: rel.clone(), body: Some(serde_json::json!({ "type": 2 })), done: Done::Nothing }),
+                })));
+            });
+        }
+    }
     menu_sep(ui);
     if c.on("CopyUserURLs") {
         item!(ui, "Copy User URL", Some(Icon::Link), false, { acts.push(Action::Copy(format!("https://discord.com/users/{}", u.id), "user URL")); });
     }
     item!(ui, "Copy Username", Some(Icon::Copy), false, { acts.push(Action::Copy(u.username.clone(), "username")); });
-    item!(ui, "Copy User ID", Some(Icon::Copy), false, { acts.push(Action::Copy(u.id.clone(), "user ID")); });
+    if c.settings.extra.developer_mode { item!(ui, "Copy User ID", Some(Icon::Copy), false, { acts.push(Action::Copy(u.id.clone(), "user ID")); }); }
 }
 
 /// Best guess at someone's roles in a server (member list or profile).
@@ -203,12 +293,48 @@ pub fn member_roles(c: &Client, g: &Guild, user_id: &str) -> Vec<String> {
 }
 
 pub fn guild_menu(ui: &mut Ui, c: &Client, g: &Guild, acts: &mut Vec<Action>) {
+    let perms = c.guild_perms(g);
     item!(ui, "Mark As Read", None, false, { acts.push(Action::MarkGuildRead(g.id.clone())); });
     menu_sep(ui);
+    if perms & CREATE_INVITE != 0 {
+        if menu_accent(ui, "Invite to Server", Icon::PersonPlus) {
+            acts.push(Action::OpenInvite(g.id.clone(), None));
+            ui.close();
+        }
+        menu_sep(ui);
+    }
     let muted = c.guild_muted(&g.id);
     item!(ui, if muted { "Unmute Server" } else { "Mute Server" }, Some(if muted { Icon::Bell } else { Icon::BellOff }), false, {
         acts.push(Action::MuteGuild(g.id.clone(), !muted));
     });
+    let level = c.mutes.notify.get(&g.id).copied().unwrap_or(0);
+    submenu(ui, "Notification Settings", |ui| {
+        for (n, label) in [(0u8, "All Messages"), (1, "Only @mentions"), (2, "Nothing")] {
+            if menu_radio(ui, label, None, level == n) {
+                acts.push(Action::Do(Do::GuildNotify { guild_id: g.id.clone(), level: n }));
+                ui.close();
+            }
+        }
+    });
+    menu_sep(ui);
+    item!(ui, "Server Settings", Some(Icon::Gear), false, {
+        acts.push(Action::OpenModal(Modal::ServerSettings(Box::new(super::manage::ServerSettings::new(g, super::manage::Page::Overview)))));
+    });
+    item!(ui, "Events", Some(Icon::Calendar), false, { acts.push(Action::Do(Do::Events(g.id.clone()))); });
+    if perms & (1 << 26) != 0 {
+        item!(ui, "Edit Server Nickname", Some(Icon::Pencil), false, {
+            let value = c.me.as_ref().map(|m| m.display_name().to_owned()).unwrap_or_default();
+            acts.push(Action::OpenModal(Modal::Prompt(super::manage2::Prompt { title: "Edit Server Nickname", label: "Nickname", value, path: format!("/guilds/{}/members/@me", g.id), key: "nick", said: "Nickname changed." })));
+        });
+    }
+    if perms & MANAGE_CHANNELS != 0 {
+        item!(ui, "Create Channel", Some(Icon::PlusCircle), false, {
+            acts.push(Action::OpenModal(Modal::CreateChannel(CreateChannel::new(g.id.clone(), None))));
+        });
+    }
+    if c.on("ServerInfo") || c.on("ViewIcons") {
+        menu_sep(ui);
+    }
     if c.on("ServerInfo") {
         item!(ui, "Server Info", Some(Icon::Help), false, { acts.push(Action::OpenModal(Modal::ServerInfo(g.id.clone()))); });
     }
@@ -224,20 +350,150 @@ pub fn guild_menu(ui: &mut Ui, c: &Client, g: &Guild, acts: &mut Vec<Action>) {
             });
         }
     }
+    if g.owner_id.as_deref() != Some(c.me_id()) {
+        menu_sep(ui);
+        item!(ui, "Leave Server", Some(Icon::ArrowLeft), true, {
+            acts.push(Action::OpenModal(Modal::Confirm(Confirm {
+                title: format!("Leave '{}'", g.name),
+                body: format!("Are you sure you want to leave {}? You won't be able to rejoin this server unless you are re-invited.", g.name),
+                yes: "Leave Server",
+                danger: true,
+                act: Some(Do::LeaveGuild(g.id.clone())),
+            })));
+        });
+    }
     menu_sep(ui);
-    item!(ui, "Copy Server ID", Some(Icon::Copy), false, { acts.push(Action::Copy(g.id.clone(), "server ID")); });
+    if c.settings.extra.developer_mode { item!(ui, "Copy Server ID", Some(Icon::Copy), false, { acts.push(Action::Copy(g.id.clone(), "server ID")); }); }
+}
+
+/// A menu row in the accent colour, for inviting.
+fn menu_accent(ui: &mut Ui, label: &str, icon: Icon) -> bool {
+    let pal = p();
+    let (r, resp, _) = menu_row(ui, false);
+    let fg = if resp.hovered() { Color32::WHITE } else { pal.accent.lerp_to_gamma(Color32::WHITE, 0.35) };
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 4.0, pal.accent);
+    }
+    text_fit(ui.painter(), pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, label, fm(14.0), fg, r.width() - 44.0);
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), Vec2::splat(20.0)), icon, fg);
+    resp.clicked()
+}
+
+fn thread_menu(ui: &mut Ui, c: &Client, t: &Channel, acts: &mut Vec<Action>) {
+    let perms = c.perms(t);
+    let manage = perms & MANAGE_THREADS != 0;
+    let mine = t.owner_id.as_deref() == Some(c.me_id());
+    let post = c.find_channel(t.parent_id.as_deref().unwrap_or("")).is_some_and(|p_| p_.is_forum());
+    let what = if post { "Post" } else { "Thread" };
+    item!(ui, "Mark As Read", None, false, { acts.push(Action::MarkChannelRead(t.id.clone())); });
+    menu_sep(ui);
+    item!(ui, &format!("{} {what}", if t.joined { "Leave" } else { "Join" }), None, false, {
+        acts.push(Action::Do(Do::JoinThread { id: t.id.clone(), join: !t.joined }));
+    });
+    if t.joined {
+        let level = c.notify_level(t);
+        submenu(ui, "Notification Settings", |ui| {
+            for (n, flag, label) in [(0u8, THREAD_ALL_MESSAGES, "All Messages"), (1, THREAD_ONLY_MENTIONS, "Only @mentions"), (2, THREAD_NO_MESSAGES, "Nothing")] {
+                if menu_radio(ui, label, None, level == n) {
+                    acts.push(Action::Do(Do::ThreadNotify { id: t.id.clone(), flags: flag }));
+                    ui.close();
+                }
+            }
+        });
+    }
+    let link = format!("https://discord.com/channels/{}/{}", t.guild_id.as_deref().unwrap_or("@me"), t.id);
+    item!(ui, "Copy Link", Some(Icon::Link), false, { acts.push(Action::Copy(link, "link")); });
+    if manage || mine {
+        menu_sep(ui);
+        item!(ui, &format!("Edit {what}"), Some(Icon::Pencil), false, { acts.push(Action::OpenModal(Modal::EditThread(EditThread::new(t)))); });
+        let closed = t.archived();
+        item!(ui, &format!("{} {what}", if closed { "Reopen" } else { "Close" }), None, false, {
+            acts.push(Action::Do(Do::ThreadFlags { id: t.id.clone(), archived: Some(!closed), locked: None }));
+        });
+    }
+    if manage {
+        let locked = t.locked();
+        item!(ui, &format!("{} {what}", if locked { "Unlock" } else { "Lock" }), None, false, {
+            acts.push(Action::Do(Do::ThreadFlags { id: t.id.clone(), archived: None, locked: Some(!locked) }));
+        });
+        if post {
+            let pinned = t.pinned_post();
+            item!(ui, if pinned { "Unpin Post" } else { "Pin Post" }, Some(Icon::Pin), false, { acts.push(Action::Do(Do::PinPost { id: t.id.clone(), pin: !pinned })); });
+        }
+        item!(ui, &format!("Delete {what}"), Some(Icon::Trash), true, {
+            acts.push(Action::OpenModal(Modal::Confirm(Confirm {
+                title: format!("Delete {what}"),
+                body: format!("Are you sure you want to delete {}? This cannot be undone.", t.name),
+                yes: if post { "Delete Post" } else { "Delete Thread" },
+                danger: true,
+                act: Some(Do::Rest { method: Method::Delete, path: format!("/channels/{}", t.id), body: None, done: Done::Nothing }),
+            })));
+        });
+    }
+    menu_sep(ui);
+    if c.settings.extra.developer_mode { item!(ui, &format!("Copy {what} ID"), Some(Icon::Copy), false, { acts.push(Action::Copy(t.id.clone(), "ID")); }); }
 }
 
 pub fn channel_menu(ui: &mut Ui, c: &Client, ch: &Channel, acts: &mut Vec<Action>) {
+    if ch.is_thread() {
+        return thread_menu(ui, c, ch, acts);
+    }
+    let perms = c.perms(ch);
     item!(ui, "Mark As Read", None, false, { acts.push(Action::MarkChannelRead(ch.id.clone())); });
     menu_sep(ui);
+    if let Some(gid) = ch.guild_id.clone().filter(|_| perms & CREATE_INVITE != 0) {
+        if menu_accent(ui, "Invite to Channel", Icon::PersonPlus) {
+            acts.push(Action::OpenInvite(gid, Some(ch.id.clone())));
+            ui.close();
+        }
+    }
     let link = format!("https://discord.com/channels/{}/{}", ch.guild_id.as_deref().unwrap_or("@me"), ch.id);
     item!(ui, "Copy Link", Some(Icon::Link), false, { acts.push(Action::Copy(link, "channel link")); });
     if let Some(t) = ch.topic.clone().filter(|t| !t.is_empty()) {
         item!(ui, "View Topic", None, false, { acts.push(Action::OpenModal(Modal::Text { title: format!("#{}", ch.name), body: t, mono: false })); });
     }
-    item!(ui, "Copy Channel ID", Some(Icon::Copy), false, { acts.push(Action::Copy(ch.id.clone(), "channel ID")); });
-    let _ = c;
+    if let Some(gid) = ch.guild_id.clone() {
+        menu_sep(ui);
+        let muted = c.channel_muted(&ch.id);
+        item!(ui, if muted { "Unmute Channel" } else { "Mute Channel" }, Some(if muted { Icon::Bell } else { Icon::BellOff }), false, {
+            acts.push(Action::Do(Do::ChannelMute { guild_id: gid.clone(), channel_id: ch.id.clone(), muted: !muted }));
+        });
+        let level = c.mutes.notify.get(&ch.id).copied();
+        let server = match c.mutes.notify.get(&gid).copied().unwrap_or(0) {
+            0 => "All Messages",
+            1 => "Only @mentions",
+            _ => "Nothing",
+        };
+        submenu(ui, "Notification Settings", |ui| {
+            for (n, label, sub) in [(None, "Use Server Default", Some(server)), (Some(0u8), "All Messages", None), (Some(1), "Only @mentions", None), (Some(2), "Nothing", None)] {
+                if menu_radio(ui, label, sub, level == n) {
+                    acts.push(Action::Do(Do::ChannelNotify { guild_id: gid.clone(), channel_id: ch.id.clone(), level: n }));
+                    ui.close();
+                }
+            }
+        });
+        if perms & MANAGE_CHANNELS != 0 {
+            menu_sep(ui);
+            item!(ui, "Create Channel", Some(Icon::PlusCircle), false, {
+                acts.push(Action::OpenModal(Modal::CreateChannel(CreateChannel::new(gid.clone(), ch.parent_id.clone()))));
+            });
+            item!(ui, "Edit Channel", Some(Icon::Gear), false, { acts.push(Action::OpenModal(Modal::EditChannel(super::manage::EditChannel::new(ch)))); });
+            if c.guild(&gid).is_some_and(|g| c.guild_perms(g) & MANAGE_ROLES != 0) {
+                item!(ui, "Edit Permissions", Some(Icon::Shield), false, { acts.push(Action::OpenModal(Modal::ChannelPerms(super::manage3::ChannelPerms::new(&ch.id)))); });
+            }
+            item!(ui, "Delete Channel", Some(Icon::Trash), true, {
+                acts.push(Action::OpenModal(Modal::Confirm(Confirm {
+                    title: "Delete Channel".into(),
+                    body: format!("Are you sure you want to delete #{}? This cannot be undone.", ch.name),
+                    yes: "Delete Channel",
+                    danger: true,
+                    act: Some(Do::Rest { method: Method::Delete, path: format!("/channels/{}", ch.id), body: None, done: Done::Nothing }),
+                })));
+            });
+        }
+    }
+    menu_sep(ui);
+    if c.settings.extra.developer_mode { item!(ui, "Copy Channel ID", Some(Icon::Copy), false, { acts.push(Action::Copy(ch.id.clone(), "channel ID")); }); }
 }
 
 pub fn image_menu(ui: &mut Ui, c: &Client, url: &str, acts: &mut Vec<Action>) {
@@ -528,7 +784,7 @@ fn role_pill(ui: &mut Ui, c: &Client, r: &Role, acts: &mut Vec<Action>) {
     if c.on("BetterRoleContext") {
         resp.context_menu(|ui| {
             item!(ui, "Copy Role Color", Some(Icon::Copy), false, { acts.push(Action::Copy(format!("#{:06x}", r.color), "role colour")); });
-            item!(ui, "Copy Role ID", Some(Icon::Copy), false, { acts.push(Action::Copy(r.id.clone(), "role ID")); });
+            if c.settings.extra.developer_mode { item!(ui, "Copy Role ID", Some(Icon::Copy), false, { acts.push(Action::Copy(r.id.clone(), "role ID")); }); }
         });
     }
 }
@@ -566,21 +822,21 @@ fn avatar_tint(id: &str) -> Color32 {
 // Dialogs
 // ---------------------------------------------------------------------------
 
-fn backdrop(ctx: &egui::Context, alpha: u8) -> bool {
+pub fn backdrop(ctx: &egui::Context) -> bool {
     let screen = ctx.content_rect();
     let resp = egui::Area::new(Id::new("modal-backdrop"))
         .order(Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(alpha));
+            ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(184));
             resp
         })
         .inner;
     resp.clicked()
 }
 
-fn dialog(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) -> Rect {
+pub fn dialog(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) -> Rect {
     let pal = p();
     let screen = ctx.content_rect();
     egui::Area::new(Id::new(("dialog", id)))
@@ -588,10 +844,11 @@ fn dialog(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) 
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(pal.chat)
-                .corner_radius(8)
+                .fill(pal.floating)
+                .corner_radius(12)
+                .stroke(Stroke::new(1.0, pal.border))
                 .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 32, spread: 0, color: Color32::from_black_alpha(120) })
-                .inner_margin(egui::Margin::same(16))
+                .inner_margin(egui::Margin::same(24))
                 .show(ui, |ui| {
                     ui.set_width(width);
                     ui.set_max_height(screen.height() - 120.0);
@@ -602,7 +859,7 @@ fn dialog(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) 
         .rect
 }
 
-fn dialog_title(ui: &mut Ui, title: &str) {
+pub fn dialog_title(ui: &mut Ui, title: &str) {
     ui.label(RichText::new(title).font(fh(20.0)).color(p().header));
     ui.add_space(8.0);
 }
@@ -613,7 +870,7 @@ pub fn modals(ctx: &egui::Context, c: &mut Client, acts: &mut Vec<Action>) {
     let pal = p();
     match &mut modal {
         Modal::Image { url, filename, zoom, offset, avatar } => {
-            close |= backdrop(ctx, 215);
+            close |= backdrop(ctx);
             let screen = ctx.content_rect();
             let max_zoom = if *avatar && c.on("UnlockedAvatarZoom") { 20.0 } else if c.on("ImageZoom") { 8.0 } else { 1.0 };
             egui::Area::new(Id::new("image-viewer")).order(Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
@@ -662,7 +919,7 @@ pub fn modals(ctx: &egui::Context, c: &mut Client, acts: &mut Vec<Action>) {
             });
         }
         Modal::Text { title, body, mono } => {
-            close |= backdrop(ctx, 180);
+            close |= backdrop(ctx);
             dialog(ctx, "text", 560.0, |ui| {
                 dialog_title(ui, title);
                 egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
@@ -682,7 +939,7 @@ pub fn modals(ctx: &egui::Context, c: &mut Client, acts: &mut Vec<Action>) {
             });
         }
         Modal::ServerInfo(gid) => {
-            close |= backdrop(ctx, 180);
+            close |= backdrop(ctx);
             if let Some(g) = c.guild(gid) {
                 dialog(ctx, "serverinfo", 440.0, |ui| {
                     ui.horizontal(|ui| {
@@ -728,7 +985,7 @@ pub fn modals(ctx: &egui::Context, c: &mut Client, acts: &mut Vec<Action>) {
             }
         }
         Modal::Permissions { guild_id, user_id, roles, channel_id } => {
-            close |= backdrop(ctx, 180);
+            close |= backdrop(ctx);
             if let Some(g) = c.guild(guild_id) {
                 let ch = channel_id.as_deref().and_then(|id| g.channels.iter().find(|x| &x.id == id));
                 let perms = g.permissions_for(user_id, roles, ch);
@@ -760,7 +1017,7 @@ pub fn modals(ctx: &egui::Context, c: &mut Client, acts: &mut Vec<Action>) {
             }
         }
         Modal::LinkConfirm(url) => {
-            close |= backdrop(ctx, 180);
+            close |= backdrop(ctx);
             let domain = url.split("://").nth(1).and_then(|r| r.split('/').next()).unwrap_or("").to_lowercase();
             dialog(ctx, "link", 440.0, |ui| {
                 dialog_title(ui, "Leaving Ferrocord");
@@ -789,7 +1046,7 @@ pub fn modals(ctx: &egui::Context, c: &mut Client, acts: &mut Vec<Action>) {
             });
         }
         Modal::Nickname { user_id, text } => {
-            close |= backdrop(ctx, 180);
+            close |= backdrop(ctx);
             let uid = user_id.clone();
             dialog(ctx, "nick", 400.0, |ui| {
                 dialog_title(ui, "Local nickname");
@@ -812,7 +1069,7 @@ pub fn modals(ctx: &egui::Context, c: &mut Client, acts: &mut Vec<Action>) {
             });
         }
         Modal::ConfirmDelete { channel_id, message_id, preview } => {
-            close |= backdrop(ctx, 180);
+            close |= backdrop(ctx);
             let (cid, mid) = (channel_id.clone(), message_id.clone());
             dialog(ctx, "delete", 440.0, |ui| {
                 dialog_title(ui, "Delete Message");
@@ -836,8 +1093,24 @@ pub fn modals(ctx: &egui::Context, c: &mut Client, acts: &mut Vec<Action>) {
                 });
             });
         }
+        Modal::Invite(w) => close |= super::servers::invite(ctx, c, w, acts),
+        Modal::AddServer(w) => close |= super::servers::add_server(ctx, c, w, acts),
+        Modal::AcceptInvite(code) => close |= super::servers::accept_invite(ctx, c, code, acts),
+        Modal::CreateChannel(w) => close |= super::servers::create_channel(ctx, c, w, acts),
+        Modal::Confirm(w) => close |= super::servers::confirm(ctx, w, acts),
+        Modal::EditThread(w) => close |= super::servers::edit_thread(ctx, c, w, acts),
+        Modal::EditChannel(w) => close |= super::manage::edit_channel(ctx, c, w, acts),
+        Modal::ServerSettings(w) => close |= super::manage::server_settings(ctx, c, w, acts),
+        Modal::Events(gid) => close |= super::manage::events(ctx, c, gid, acts),
+        Modal::EditRole(w) => close |= super::manage2::edit_role(ctx, c, w, acts),
+        Modal::Prompt(w) => close |= super::manage2::prompt(ctx, w, acts),
+        Modal::NewEvent(w) => close |= super::manage2::new_event(ctx, c, w, acts),
+        Modal::Soundboard(w) => close |= super::vc_more::soundboard(ctx, c, w, acts),
+        Modal::Translate(w) => close |= super::translate::window(ctx, c, w, acts),
+        Modal::MemberRoles(w) => close |= super::manage3::member_roles(ctx, c, w, acts),
+        Modal::ChannelPerms(w) => close |= super::manage3::channel_perms(ctx, c, w, acts),
         Modal::BotForm(form) => {
-            close |= backdrop(ctx, 180);
+            close |= backdrop(ctx);
             let mut submit = false;
             dialog(ctx, "botform", 460.0, |ui| {
                 ui.label(RichText::new(form.app_name.to_uppercase()).font(fh(12.0)).color(pal.secondary));
@@ -901,7 +1174,7 @@ fn full_date(ts: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Discord-style section names for the Unicode emoji groups.
-fn group_label(g: emojis::Group) -> &'static str {
+pub fn group_label(g: emojis::Group) -> &'static str {
     use emojis::Group::*;
     match g {
         SmileysAndEmotion => "Smileys & Emotion",
@@ -919,119 +1192,6 @@ fn group_label(g: emojis::Group) -> &'static str {
 /// Every emoji Twemoji has a picture for (Twemoji 17 covers Emoji 16).
 pub fn emoji_supported(e: &emojis::Emoji) -> bool {
     e.emoji_version().major() <= 16
-}
-
-pub fn emoji_picker(ctx: &egui::Context, c: &mut Client, acts: &mut Vec<Action>) {
-    if c.emoji_picker.is_none() {
-        return;
-    }
-    let guild_emojis: Vec<(String, Emoji)> = match c.selected_guild.as_deref().and_then(|g| c.guild(g)) {
-        Some(g) => g.emojis.iter().map(|e| (g.name.clone(), e.clone())).collect(),
-        None => Vec::new(),
-    };
-    let Some(picker) = &mut c.emoji_picker else { return };
-    let pal = p();
-    let screen = ctx.content_rect();
-    let size = vec2(420.0, 400.0);
-    let mut pos = picker.anchor - vec2(size.x - 40.0, size.y + 8.0);
-    pos.x = pos.x.clamp(8.0, screen.right() - size.x - 8.0);
-    pos.y = pos.y.clamp(40.0, screen.bottom() - size.y - 8.0);
-    let target = picker.target;
-    let message = picker.message.clone();
-    let mut chosen: Option<(String, String)> = None; // (insert text, reaction api form)
-    let resp = egui::Area::new(Id::new("emoji-picker")).order(Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
-        egui::Frame::new()
-            .fill(pal.floating)
-            .corner_radius(8)
-            .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(110) })
-            .inner_margin(egui::Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_width(size.x - 24.0);
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut picker.search)
-                        .hint_text("Find the perfect emoji")
-                        .desired_width(f32::INFINITY)
-                        .margin(egui::Margin::same(6))
-                        .background_color(pal.rail),
-                );
-                r.request_focus();
-                ui.add_space(8.0);
-                let q = picker.search.trim().to_lowercase();
-                egui::ScrollArea::vertical().max_height(size.y - 80.0).show(ui, |ui| {
-                    if !guild_emojis.is_empty() {
-                        let list: Vec<&(String, Emoji)> = guild_emojis.iter().filter(|(_, e)| q.is_empty() || e.name.to_lowercase().contains(&q)).collect();
-                        if !list.is_empty() {
-                            section_label(ui, &list[0].0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                                for (_, e) in list {
-                                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
-                                    if resp.hovered() {
-                                        ui.painter().rect_filled(r, 4.0, pal.hover);
-                                    }
-                                    let ext = if e.animated { "gif" } else { "webp" };
-                                    if ui.is_rect_visible(r) {
-                                        egui::Image::new(format!("{CDN}/emojis/{}.{ext}?size=48", e.id)).paint_at(ui, r.shrink(6.0));
-                                    }
-                                    if resp.on_hover_text(format!(":{}:", e.name)).clicked() {
-                                        let md = format!("<{}:{}:{}>", if e.animated { "a" } else { "" }, e.name, e.id);
-                                        chosen = Some((md, format!("{}:{}", e.name, e.id)));
-                                    }
-                                }
-                            });
-                            ui.add_space(8.0);
-                        }
-                    }
-                    for group in emojis::Group::iter() {
-                        let list: Vec<&emojis::Emoji> = group
-                            .emojis()
-                            .filter(|e| emoji_supported(e) && matches!(e.skin_tone(), None | Some(emojis::SkinTone::Default)))
-                            .filter(|e| q.is_empty() || e.name().contains(&q) || e.shortcodes().any(|s| s.contains(&q)))
-                            .collect();
-                        if list.is_empty() {
-                            continue;
-                        }
-                        section_label(ui, group_label(group));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                            for e in list {
-                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
-                                if !ui.is_rect_visible(r) {
-                                    continue;
-                                }
-                                if resp.hovered() {
-                                    ui.painter().rect_filled(r, 4.0, pal.hover);
-                                }
-                                egui::Image::new(twemoji_url(e.as_str())).paint_at(ui, r.shrink(6.0));
-                                let tip = e.shortcode().map(|s| format!(":{s}:")).unwrap_or_else(|| e.name().to_owned());
-                                if resp.on_hover_text(tip).clicked() {
-                                    chosen = Some((e.as_str().to_owned(), e.as_str().to_owned()));
-                                }
-                            }
-                        });
-                        ui.add_space(8.0);
-                    }
-                });
-            });
-    });
-    let rect = resp.response.rect;
-    let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p_| !rect.contains(p_)));
-    if let Some((text, api)) = chosen {
-        match (target, message) {
-            (PickerTarget::Reaction, Some((cid, mid))) => {
-                acts.push(Action::React { channel_id: cid, message_id: mid, emoji: api, add: true });
-                acts.push(Action::CloseEmojiPicker);
-            }
-            _ => {
-                acts.push(Action::InsertText(text));
-                if !ctx.input(|i| i.modifiers.shift) {
-                    acts.push(Action::CloseEmojiPicker);
-                }
-            }
-        }
-    } else if outside || ctx.input(|i| i.key_pressed(Key::Escape)) {
-        acts.push(Action::CloseEmojiPicker);
-    }
 }
 
 // ---------------------------------------------------------------------------

@@ -4,7 +4,8 @@
 use crate::backend::{self, Event, ReadyData};
 use crate::model::*;
 use crate::settings::Settings;
-use crate::ui::client::{Client, MemberList, Popout, SettingsPage};
+use crate::ui::client::{Client, EmojiPicker, MemberList, Modal, PickerTab, PickerTarget, Popout, SettingsPage};
+use crate::ui::state::{InboxTab, NewThread, Popover, Side};
 use eframe::egui;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -78,6 +79,33 @@ pub fn client(ctx: &egui::Context, settings: Settings, view: Option<&str>) -> Cl
     let (c_info, c_welcome, c_ann, c_text, c_general, c_help, c_showcase, c_memes, c_voice, c_lounge, c_pair) =
         (ch(1), ch(2), ch(3), ch(4), ch(5), ch(6), ch(7), ch(8), ch(9), ch(10), ch(11));
     let last = |n: i64| sf(now - 60_000 * n, 900 + n);
+    // Threads and a forum.
+    let c_forum = ch(12);
+    let (tag_q, tag_solved, tag_show, tag_bug) = (ch(21), ch(22), ch(23), ch(24));
+    let th_bench = sf(now - 62 * 60_000, 3003);
+    let th_meetup = sf(now - 3 * day, 6002);
+    let (post_borrow, post_egui, post_cross, post_old) = (sf(now - 2 * day, 6101), sf(now - 5 * 3_600_000, 6102), sf(now - 9 * day, 6103), sf(now - 40 * day, 6104));
+    let thread = |id: &String, parent: &String, name: &str, owner: &Person, count: i64, last_mins: i64, joined: bool, tags: Vec<&String>, flags: i64, archived: bool| {
+        let mut v = json!({
+            "id": id, "type": 11, "guild_id": g1, "parent_id": parent, "name": name, "owner_id": owner.id,
+            "message_count": count, "total_message_sent": count, "member_count": 3 + count / 4, "flags": flags,
+            "last_message_id": sf(now - last_mins * 60_000, 7000 + count), "applied_tags": tags,
+            "thread_metadata": { "archived": archived, "locked": false, "auto_archive_duration": 4320, "archive_timestamp": iso(now - last_mins * 60_000) },
+        });
+        if joined {
+            v["member"] = json!({ "flags": 2 });
+        }
+        v
+    };
+    let t_bench = thread(&th_bench, &c_general, "async runtime benchmark", &juniper, 6, 20, true, vec![], 0, false);
+    let threads_json = vec![
+        t_bench.clone(),
+        thread(&th_meetup, &c_general, "Saturday meetup planning", &nova, 23, 180, false, vec![], 0, false),
+        thread(&post_borrow, &c_forum, "Borrow checker complains about a closure in a loop", &sasha, 14, 35, true, vec![&tag_q, &tag_solved], 0, false),
+        thread(&post_egui, &c_forum, "Show & tell: a tiny egui plotting widget", &rin, 8, 90, false, vec![&tag_show], 0, false),
+        thread(&post_cross, &c_forum, "Read this before posting", &nova, 2, 9 * 1440, false, vec![], 2, false),
+        thread(&post_old, &c_forum, "Cross-compiling to aarch64 fails at link time", &kai, 31, 30 * 1440, false, vec![&tag_q, &tag_bug], 0, false),
+    ];
     let guild1 = json!({
         "id": g1, "name": "Rustacean Lounge", "owner_id": nova.id, "member_count": 1284,
         "description": "A cosy place to talk Rust, show off projects and ask for help.",
@@ -98,11 +126,27 @@ pub fn client(ctx: &egui::Context, settings: Settings, view: Option<&str>) -> Cl
             { "id": c_help, "type": 0, "name": "help", "position": 1, "parent_id": c_text, "topic": "Ask questions, share errors, get unstuck", "last_message_id": last(3) },
             { "id": c_showcase, "type": 0, "name": "showcase", "position": 2, "parent_id": c_text, "last_message_id": last(400) },
             { "id": c_memes, "type": 0, "name": "memes", "position": 3, "parent_id": c_text, "last_message_id": last(20) },
+            { "id": c_forum, "type": 15, "name": "project-help", "position": 4, "parent_id": c_text, "topic": "Stuck on something? Start a post and tag it.",
+              "default_sort_order": 0, "default_forum_layout": 1, "last_message_id": last(35),
+              "available_tags": [
+                  { "id": tag_q, "name": "Question", "emoji_id": null, "emoji_name": "❓" },
+                  { "id": tag_solved, "name": "Solved", "moderated": true, "emoji_id": null, "emoji_name": "✅" },
+                  { "id": tag_show, "name": "Showcase", "emoji_id": null, "emoji_name": "🎨" },
+                  { "id": tag_bug, "name": "Bug" },
+              ] },
             { "id": c_voice, "type": 4, "name": "Voice Channels", "position": 2 },
             { "id": c_lounge, "type": 2, "name": "Lounge", "position": 0, "parent_id": c_voice },
             { "id": c_pair, "type": 2, "name": "Pair Programming", "position": 1, "parent_id": c_voice },
         ],
         "emojis": [],
+        "stickers": [
+            { "id": "9001", "name": "ferris wave", "description": "hello", "format_type": 3 },
+            { "id": "9002", "name": "ship it", "description": "release day", "format_type": 3 },
+            { "id": "9003", "name": "borrow checked", "description": "it compiles", "format_type": 3 },
+            { "id": "9004", "name": "unsafe", "description": "careful", "format_type": 3 },
+            { "id": "9005", "name": "crab rave", "description": "party", "format_type": 3 },
+        ],
+        "threads": threads_json,
         "members": [ { "user": { "id": me.id }, "roles": [r_contrib], "joined_at": iso(now - 400 * day) } ],
     });
     let simple_guild = |n: i64, name: &str, chans: &[&str], unread: bool| {
@@ -168,7 +212,7 @@ pub fn client(ctx: &egui::Context, settings: Settings, view: Option<&str>) -> Cl
     let rel = |p: &Person, kind: u8| Relationship { user: u(p), kind, since: Some(iso(now - 100 * day)) };
     let relationships = vec![
         rel(&nova, 1), rel(&milo, 1), rel(&juniper, 1), rel(&sasha, 1), rel(&kai, 1), rel(&rin, 1),
-        Relationship { user: User { id: sf(now - 30 * day, 77), username: "pixel.panda".into(), global_name: Some("Pixel Panda".into()), avatar: None, bot: false }, kind: 3, since: Some(iso(now - day)) },
+        Relationship { user: User { id: sf(now - 30 * day, 77), username: "pixel.panda".into(), global_name: Some("Pixel Panda".into()), avatar: None, bot: false, premium_type: 0 }, kind: 3, since: Some(iso(now - day)) },
     ];
     let pres = |status: &str, activity: Option<&str>, mobile: bool| Presence {
         status: status.into(),
@@ -253,6 +297,7 @@ pub fn client(ctx: &egui::Context, settings: Settings, view: Option<&str>) -> Cl
         msg(2, 60 * 26 - 1, &kai, "who's up for the meetup on saturday?", json!({})),
         msg(3, 62, &juniper, "Finally got my **async runtime** benchmark working — it's *way* faster than I expected", json!({
             "reactions": [ { "emoji": { "name": "🔥" }, "count": 5, "me": true }, { "emoji": { "name": "🦀" }, "count": 3, "me": false } ],
+            "thread": t_bench,
         })),
         msg(4, 61, &juniper, "here's the core loop if anyone wants to review:", json!({})),
         msg(41, 61, &juniper, rust_code, json!({})),
@@ -325,6 +370,57 @@ pub fn client(ctx: &egui::Context, settings: Settings, view: Option<&str>) -> Cl
     if let Some(m) = log.messages.iter_mut().find(|m| m.content.starts_with("Yep!")) {
         m.edit_history.push("Yep! It keeps your place now".into());
     }
+
+    // Inside the benchmark thread, and the forum posts' opening messages.
+    let in_thread = |chan: &String, n: i64, mins: i64, who: &Person, text: &str| msg(n, mins, who, text, json!({ "channel_id": chan }));
+    let bench: Vec<Message> = [
+        in_thread(&th_bench, 50, 58, &milo, "what are you comparing against? tokio's multi-thread scheduler?"),
+        in_thread(&th_bench, 51, 55, &juniper, "yes, plus `smol`. Mine wins on the ping-pong test and loses badly on timers 😅"),
+        in_thread(&th_bench, 52, 54, &juniper, "numbers:\n- ping-pong: **1.4x**\n- spawn storm: 1.1x\n- timers: 0.6x"),
+        in_thread(&th_bench, 53, 40, &nova, "timers are usually a heap vs wheel thing, happy to look at it at the meetup"),
+        in_thread(&th_bench, 54, 22, &me, "can you push the harness? I'd like to run it on my laptop too"),
+        in_thread(&th_bench, 55, 20, &juniper, "pushed to the `bench` branch"),
+    ]
+    .iter()
+    .filter_map(Message::from_json)
+    .collect();
+    let tlog = c.logs.entry(th_bench.clone()).or_default();
+    tlog.messages = bench;
+    tlog.loaded = true;
+    tlog.reached_start = true;
+    tlog.scroll_to_bottom = true;
+    for (post, n, mins, who, text, extra) in [
+        (&post_borrow, 60, 2 * 1440, &sasha, "I'm pushing closures into a `Vec` inside a `for` loop and each one borrows the loop variable. The compiler says the borrow doesn't live long enough — do I need `move` here, or is there a nicer way?", json!({ "reactions": [{ "emoji": { "name": "👍" }, "count": 3, "me": false }] })),
+        (&post_egui, 61, 300, &rin, "Made a small plotting widget on top of egui's painter: pan, zoom and a hover read-out in about 200 lines. Feedback welcome!", json!({ "reactions": [{ "emoji": { "name": "🎨" }, "count": 7, "me": true }] })),
+        (&post_cross, 62, 9 * 1440, &nova, "Include the full error, your toolchain version and what you already tried. Mark your post **Solved** when it is.", json!({})),
+        (&post_old, 63, 40 * 1440, &kai, "Linking fails with `undefined reference` to a handful of OpenSSL symbols when targeting aarch64-unknown-linux-gnu.", json!({})),
+    ] {
+        let mut extra = extra;
+        extra["channel_id"] = json!(post);
+        extra["id"] = json!(post);
+        c.more.openers.insert(post.clone(), Message::from_json(&msg(n, mins, who, text, extra)));
+    }
+    // Replies inside the first forum post.
+    let mut post: Vec<Message> = c.more.openers.get(&post_borrow).cloned().flatten().into_iter().collect();
+    post.extend(
+        [
+            in_thread(&post_borrow, 70, 2 * 1440 - 20, &nova, "`move` is the fix: each closure then owns its own copy of the loop variable instead of borrowing it."),
+            in_thread(&post_borrow, 71, 2 * 1440 - 15, &sasha, "that did it, thank you! marking as solved"),
+            in_thread(&post_borrow, 72, 35, &milo, "for anyone finding this later: the same applies to `thread::spawn` in a loop"),
+        ]
+        .iter()
+        .filter_map(Message::from_json),
+    );
+    let plog = c.logs.entry(post_borrow.clone()).or_default();
+    plog.messages = post;
+    plog.loaded = true;
+    plog.reached_start = true;
+    plog.scroll_to_bottom = true;
+    // Pinned messages and recent mentions.
+    let general = c.logs.get(&c_general).map(|l| l.messages.clone()).unwrap_or_default();
+    c.more.pins.insert(c_general.clone(), general.iter().filter(|m| m.content.starts_with("Reminder") || m.content.starts_with("`toml`")).cloned().rev().collect());
+    c.more.mentions = general.iter().filter(|m| m.content.starts_with("@Ferris")).cloned().collect();
+    (c.more.mentions_loaded, c.more.mentions_end) = (true, true);
 
     // DM with Nova
     let dm_msgs: Vec<Message> = [
@@ -409,19 +505,182 @@ pub fn client(ctx: &egui::Context, settings: Settings, view: Option<&str>) -> Cl
             c.selected_guild = None;
             c.selected_channel = Some(dm_nova.clone());
         }
-        v @ ("settings" | "plugins" | "appearance" | "voice-settings") => {
+        v @ ("settings" | "plugins" | "appearance" | "voice-settings" | "profiles" | "connections" | "apps" | "keybinds" | "accessibility" | "streamer" | "nitro" | "privacy" | "games") => {
             c.selected_guild = Some(g1.clone());
             c.selected_channel = Some(c_general.clone());
             c.settings_open = Some(match v {
                 "plugins" => SettingsPage::Plugins,
+                "profiles" => SettingsPage::Profiles,
+                "connections" => SettingsPage::Connections,
+                "apps" => SettingsPage::AuthorizedApps,
+                "keybinds" => SettingsPage::Keybinds,
+                "accessibility" => SettingsPage::Accessibility,
+                "streamer" => SettingsPage::StreamerMode,
+                "nitro" => SettingsPage::Nitro,
+                "privacy" => SettingsPage::Privacy,
+                "games" => SettingsPage::Games,
                 "appearance" => SettingsPage::Appearance,
                 "voice-settings" => SettingsPage::Voice,
                 _ => SettingsPage::Account,
             });
+            c.settings.extra.games = vec![crate::settings::Game { name: "Hollow Knight".into(), exe: "hollow_knight.exe".into() }, crate::settings::Game { name: "Factorio".into(), exe: "factorio.exe".into() }];
+            c.more.playing = Some("Factorio".into());
+            c.more.fetched.insert("user-settings", json!({ "explicit_content_filter": 1, "default_guilds_restricted": false, "friend_source_flags": { "all": false, "mutual_friends": true, "mutual_guilds": false }, "show_current_game": true }));
+            c.more.fetched.insert("connections", json!([
+                { "type": "github", "id": "1", "name": "ferris-the-crab", "verified": true, "visibility": 1 },
+                { "type": "spotify", "id": "2", "name": "Ferris", "verified": true, "visibility": 0 },
+            ]));
+            c.more.fetched.insert("oauth-tokens", json!([
+                { "id": "71", "scopes": ["identify", "guilds"], "application": { "name": "Crate Tracker", "description": "Tells you when your favourite crates publish a new version." } },
+                { "id": "72", "scopes": ["identify"], "application": { "name": "Rust Playground Sign-in", "description": "" } },
+            ]));
+        }
+        "forum" | "new-post" | "forum-view" => {
+            c.selected_guild = Some(g1.clone());
+            c.selected_channel = Some(c_forum.clone());
+            c.arrive();
+            if view == Some("new-post") {
+                let f = c.more.forums.entry(c_forum.clone()).or_default();
+                f.composing = true;
+                f.title = "Lifetime error when returning an iterator".into();
+                f.post_tags = vec![tag_q.clone()];
+            }
+            if view == Some("forum-view") {
+                c.more.popover = Some(Popover::ForumView { channel_id: c_forum.clone(), anchor: egui::pos2(900.0, 150.0) });
+            }
+        }
+        "search" => {
+            c.selected_guild = Some(g1.clone());
+            c.selected_channel = Some(c_general.clone());
+            c.arrive();
+            c.run(crate::ui::net::Do::SearchText("meetup".into()));
+            c.run(crate::ui::net::Do::Search { offset: 0, oldest_first: false });
+        }
+        "server-settings" | "server-roles" | "server-invites" | "server-bans" | "events" | "edit-channel" | "translate" | "soundboard" | "edit-voice" | "edit-role" | "new-event" | "server-members" | "audit-log" | "channel-perms" => {
+            c.selected_guild = Some(g1.clone());
+            c.selected_channel = Some(c_general.clone());
+            c.arrive();
+            use crate::ui::manage::{EditChannel, Page, ServerSettings, demo_events};
+            c.more.events.insert(g1.clone(), demo_events(now, &c_lounge));
+            c.more.guild_invites.insert(g1.clone(), vec![
+                json!({ "code": "kX7mQp2a", "inviter": user_json(&nova), "channel": { "name": "welcome" }, "uses": 212, "max_uses": 0, "expires_at": null }),
+                json!({ "code": "Rt9wLm4z", "inviter": user_json(&milo), "channel": { "name": "general" }, "uses": 3, "max_uses": 10, "expires_at": iso(now + 5 * day) }),
+            ]);
+            c.more.bans.insert(g1.clone(), vec![(u(&rin), "Spamming invite links".to_owned())]);
+            let role_id = |name: &str| c.guild(&g1).and_then(|g| g.roles.iter().find(|r| r.name == name).map(|r| r.id.clone())).unwrap_or_default();
+            let (r_admin, r_mod, r_contrib) = (role_id("Admin"), role_id("Moderator"), role_id("Contributor"));
+            c.more.fetched.insert("members", json!({ "members": [
+                { "member": { "user": user_json(&nova), "roles": [r_admin] } },
+                { "member": { "user": user_json(&milo), "roles": [r_mod] } },
+                { "member": { "user": user_json(&kai), "roles": [r_contrib.clone()], "nick": "kai (afk)" } },
+                { "member": { "user": user_json(&rin), "roles": [] } },
+            ] }));
+            let stamp = |ago: i64| (((now - ago) - 1_420_070_400_000) << 22).to_string();
+            c.more.fetched.insert("audit", json!({
+                "users": [user_json(&nova), user_json(&milo), user_json(&rin)],
+                "audit_log_entries": [
+                    { "id": stamp(600_000), "user_id": nova.id, "target_id": rin.id, "action_type": 22, "reason": "Spamming invite links" },
+                    { "id": stamp(7_200_000), "user_id": milo.id, "target_id": c_general, "action_type": 11 },
+                    { "id": stamp(day), "user_id": nova.id, "target_id": r_contrib, "action_type": 30 },
+                    { "id": stamp(2 * day), "user_id": milo.id, "target_id": "0", "action_type": 62, "changes": [{ "key": "name", "old_value": "ferris_party" }] },
+                ],
+            }));
+            let page = match view {
+                Some("server-roles") => Page::Roles,
+                Some("server-invites") => Page::Invites,
+                Some("server-bans") => Page::Bans,
+                Some("server-members") => Page::Members,
+                Some("audit-log") => Page::AuditLog,
+                _ => Page::Overview,
+            };
+            c.modal = match view {
+                Some("events") => Some(Modal::Events(g1.clone())),
+                Some("edit-voice") => c.find_channel(&c_lounge).map(|ch| Modal::EditChannel(EditChannel::new(ch))),
+                Some("soundboard") => {
+                    c.more.fetched.insert("sounds-default", json!([
+                        { "name": "quack", "sound_id": "1", "emoji_name": "🦆" }, { "name": "airhorn", "sound_id": "2", "emoji_name": "🔊" },
+                        { "name": "cricket", "sound_id": "3", "emoji_name": "🦗" }, { "name": "golf clap", "sound_id": "4", "emoji_name": "👏" },
+                        { "name": "sad horn", "sound_id": "5", "emoji_name": "🎺" }, { "name": "ba dum tss", "sound_id": "6", "emoji_name": "🥁" },
+                    ]));
+                    c.more.fetched.insert("sounds-guild", json!({ "items": [{ "name": "it compiles", "sound_id": "9", "emoji_name": "🦀" }, { "name": "borrow checker", "sound_id": "10" }] }));
+                    Some(Modal::Soundboard(crate::ui::vc_more::Soundboard { channel_id: c_lounge.clone(), guild_id: Some(g1.clone()) }))
+                }
+                Some("translate") => Some(Modal::Translate(crate::ui::translate::TranslateSettings::of(&c.settings.options))),
+                Some("channel-perms") => Some(Modal::ChannelPerms(crate::ui::manage3::ChannelPerms::new(&c_general))),
+                Some("new-event") => Some(Modal::NewEvent(crate::ui::manage2::NewEvent::new(&g1))),
+                Some("edit-role") => c.guild(&g1).and_then(|g| g.roles.iter().find(|r| r.name == "Moderator").map(|r| Modal::EditRole(crate::ui::manage2::RoleEdit::of(&g.id, r)))),
+                Some("edit-channel") => c.find_channel(&c_general).map(|ch| Modal::EditChannel(EditChannel::new(ch))),
+                _ => c.guild(&g1).map(|g| Modal::ServerSettings(Box::new(ServerSettings::new(g, page)))),
+            };
+        }
+        "stage" | "stage-offer" => {
+            c.selected_guild = Some(g1.clone());
+            c.join_voice(&c_lounge);
+            c.selected_channel = Some(c_lounge.clone());
+            c.arrive();
+            // Made-up pictures: a fake desktop for the stream, a plain one for the camera.
+            let (w, h) = (640usize, 360usize);
+            let mut screen = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    let bar = y < 22;
+                    let win = (80..420).contains(&x) && (60..300).contains(&y);
+                    let px: [u8; 4] = if bar { [32, 34, 40, 255] } else if win { if y < 84 { [58, 62, 74, 255] } else { [24, 26, 32, 255] } } else { [(40 + x / 8) as u8, (70 + y / 6) as u8, 140, 255] };
+                    screen[i..i + 4].copy_from_slice(&px);
+                }
+            }
+            let cam: Vec<u8> = (0..w * h).flat_map(|i| [(60 + (i / w) / 6) as u8, 80, (120 - (i / w) / 8) as u8, 255]).collect();
+            if view == Some("stage") {
+                c.more.watching = Some(kai.id.clone());
+                crate::video::put(&crate::video::stream_key(&kai.id), w, h, screen);
+            }
+            c.more.camera = true;
+            if let Some(vs) = c.voice_states.get_mut(&me.id) {
+                vs.self_video = true;
+            }
+            crate::video::put(crate::camera::PREVIEW, w, h, cam);
+        }
+        "call" => {
+            c.selected_guild = None;
+            c.selected_channel = Some(dm_nova.clone());
+            c.arrive();
+            c.more.calls.insert(dm_nova.clone(), vec![me.id.clone()]);
+        }
+        "post" => {
+            c.selected_guild = Some(g1.clone());
+            c.selected_channel = Some(post_borrow.clone());
         }
         other => {
             c.selected_guild = Some(g1.clone());
             c.selected_channel = Some(c_general.clone());
+            c.arrive();
+            let under = |x: f32| egui::pos2(x, 73.0);
+            match other {
+                "thread" => c.more.side = Some(Side::Thread(th_bench.clone())),
+                "new-thread" => c.more.side = Some(Side::New(NewThread { parent: c_general.clone(), name: "Snack rota".into(), ..Default::default() })),
+                "pins" => c.more.popover = Some(Popover::Pins { channel_id: c_general.clone(), anchor: under(984.0) }),
+                "notify" => c.more.popover = Some(Popover::Notify { channel_id: c_general.clone(), anchor: under(944.0) }),
+                "threads" => c.more.popover = Some(Popover::Threads { channel_id: c_general.clone(), search: String::new(), anchor: under(904.0) }),
+                "inbox" => c.more.popover = Some(Popover::Inbox { tab: InboxTab::ForYou, anchor: egui::pos2(1106.0, 28.0) }),
+                "unreads" => c.more.popover = Some(Popover::Inbox { tab: InboxTab::Unreads, anchor: egui::pos2(1106.0, 28.0) }),
+                "mentions" => c.more.popover = Some(Popover::Inbox { tab: InboxTab::Mentions, anchor: egui::pos2(1106.0, 28.0) }),
+                "guild-menu" => drop(ctx.data_mut(|d| d.insert_temp(egui::Id::new("demo-open"), "guild-menu"))),
+                "thread-menu" => {
+                    c.more.side = Some(Side::Thread(th_bench.clone()));
+                    drop(ctx.data_mut(|d| d.insert_temp(egui::Id::new("demo-open"), "thread-menu")));
+                }
+                "gifs" | "stickers" | "emoji-picker" => {
+                    let tab = match other {
+                        "gifs" => PickerTab::Gifs,
+                        "stickers" => PickerTab::Stickers,
+                        _ => PickerTab::Emoji,
+                    };
+                    c.more.gifs.categories = crate::ui::picker::demo_categories();
+                    c.emoji_picker = Some(EmojiPicker { target: PickerTarget::Composer, tab, message: None, anchor: egui::pos2(1007.0, 737.0), search: String::new() });
+                }
+                _ => {}
+            }
             // Pre-filled message box, to show the suggestion list.
             let draft = match other {
                 "slash" => Some("/r"),

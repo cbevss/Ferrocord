@@ -1,8 +1,10 @@
 //! The chat column: channel header, message list and message box.
 
-use super::client::{Action, Client, Modal, PickerTarget, ReplyTarget, message_link_ids};
+use super::client::{Action, Client, Modal, PickerTab, PickerTarget, ReplyTarget, message_link_ids};
 use super::icons::{self, Icon};
-use super::markup::{self, Block, Cx};
+use super::markup::{self, Cx};
+use super::net::Do;
+use super::state::Popover;
 use super::widgets::*;
 use crate::backend::{Command, Upload};
 use crate::model::*;
@@ -13,20 +15,99 @@ use eframe::egui::{
 };
 use std::time::Duration;
 
-pub const HEADER_H: f32 = 48.0;
+pub const HEADER_H: f32 = 49.0;
 
-/// Channel header bar.
-pub fn header(ui: &mut Ui, rect: Rect, c: &Client, ch: &Channel, acts: &mut Vec<Action>) {
+/// Channel header bar. `side` is the one on a thread opened beside the chat.
+pub fn header(ui: &mut Ui, rect: Rect, c: &Client, ch: &Channel, side: bool, acts: &mut Vec<Action>) {
     let pal = p();
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, pal.chat);
-    painter.line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, if pal.light { Color32::from_black_alpha(25) } else { Color32::from_black_alpha(70) }),
-    );
-    let cy = rect.center().y;
-    let mut x = rect.left() + 16.0;
+    painter.line_segment([pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)], Stroke::new(1.0, tint(0.122)));
+    let cy = rect.top() + 24.0;
     let is_dm = ch.guild_id.is_none();
+    let guild = ch.guild_id.as_deref().and_then(|g| c.guild(g));
+
+    // The search box sits at the far right of a full-width header.
+    let search_w = if side || rect.width() < 560.0 {
+        0.0
+    } else if rect.width() < 760.0 {
+        144.0
+    } else {
+        240.0
+    };
+    if search_w > 0.0 {
+        search_box(ui, Rect::from_min_size(pos2(rect.right() - 8.0 - search_w, cy - 16.0), vec2(search_w, 32.0)), c, acts);
+    }
+
+    // Buttons, from the right edge in.
+    let mut right = rect.right() - 8.0 - if search_w > 0.0 { search_w + 8.0 } else { 0.0 };
+    let mut btn = |ui: &mut Ui, icon: Icon, tip: &str, active: bool| -> egui::Response {
+        let r = Rect::from_min_size(pos2(right - 32.0, cy - 16.0), Vec2::splat(32.0));
+        right -= 40.0;
+        let resp = ui.interact(r, ui.id().with(("hdr", &ch.id, tip)), Sense::click());
+        let col = if active { pal.header } else if resp.hovered() { pal.secondary } else { pal.muted };
+        icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(20.0)), icon, col);
+        resp.on_hover_text(tip).on_hover_cursor(CursorIcon::PointingHand)
+    };
+    let shown = |what: &str| match &c.more.popover {
+        Some(Popover::Pins { channel_id, .. }) => what == "pins" && *channel_id == ch.id,
+        Some(Popover::Threads { channel_id, .. }) => what == "threads" && *channel_id == ch.id,
+        Some(Popover::Notify { channel_id, .. }) => what == "notify" && *channel_id == ch.id,
+        _ => false,
+    };
+    let toggle = |what: &str, p: Popover| Action::Do(if shown(what) { Do::ClosePopover } else { Do::Popover(p) });
+    let id = || ch.id.clone();
+
+    if side && btn(ui, Icon::Close, "Close", false).clicked() {
+        acts.push(Action::Do(Do::CloseSide));
+    }
+    if ch.is_thread() {
+        let r = btn(ui, Icon::Dots, "More", false);
+        if c.demo && ui.data(|d| d.get_temp::<&'static str>(egui::Id::new("demo-open"))) == Some("thread-menu") {
+            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&r));
+        }
+        egui::Popup::menu(&r).show(|ui| super::popups::channel_menu(ui, c, ch, acts));
+    }
+    if !side && !ch.is_forum() && ch.kind != CH_GROUP_DM {
+        let (icon, what) = if ch.kind == CH_DM { (Icon::Person, "User Profile") } else { (Icon::People, "Member List") };
+        let tip = format!("{} {what}", if c.show_members { "Hide" } else { "Show" });
+        if btn(ui, icon, &tip, c.show_members).clicked() {
+            acts.push(Action::ToggleMembers);
+        }
+    }
+    if !ch.is_forum() {
+        let r = btn(ui, Icon::Pin, "Pinned Messages", shown("pins"));
+        if r.clicked() {
+            acts.push(toggle("pins", Popover::Pins { channel_id: id(), anchor: r.rect.right_bottom() }));
+        }
+    }
+    if !is_dm {
+        let quiet = c.channel_muted(&ch.id) || c.notify_level(ch) == 2;
+        let r = btn(ui, if quiet { Icon::BellOff } else { Icon::Bell }, "Notification Settings", shown("notify"));
+        if r.clicked() {
+            acts.push(toggle("notify", Popover::Notify { channel_id: id(), anchor: r.rect.right_bottom() }));
+        }
+        if !side && matches!(ch.kind, CH_TEXT | CH_ANNOUNCEMENT) {
+            let r = btn(ui, Icon::Thread, "Threads", shown("threads"));
+            if r.clicked() {
+                acts.push(toggle("threads", Popover::Threads { channel_id: id(), search: String::new(), anchor: r.rect.right_bottom() }));
+            }
+        }
+    }
+    if !side && is_dm {
+        let ongoing = c.more.calls.contains_key(&ch.id);
+        let mine = c.voice.as_ref().is_some_and(|v| v.channel_id == ch.id);
+        if !mine && btn(ui, Icon::Phone, if ongoing { "Join Call" } else { "Start Voice Call" }, ongoing).clicked() {
+            acts.push(Action::Do(Do::Call(ch.id.clone())));
+        }
+    }
+    if !side && c.on("JumpToTop") && !ch.is_forum() && btn(ui, Icon::ArrowUp, "Jump to first message", false).clicked() {
+        acts.push(Action::JumpToStart(ch.id.clone()));
+    }
+    let end = right;
+
+    // Name on the left
+    let mut x = rect.left() + 16.0;
     if ch.kind == CH_DM {
         if let Some(u) = ch.recipients.first() {
             let r = Rect::from_center_size(pos2(x + 12.0, cy), Vec2::splat(24.0));
@@ -39,74 +120,87 @@ pub fn header(ui: &mut Ui, rect: Rect, c: &Client, ch: &Channel, acts: &mut Vec<
         paint_image(ui, r, 12.0, ch.group_icon_url().as_deref(), &ch.dm_title(), pal.accent);
         x += 32.0;
     } else {
-        icons::paint(&painter, Rect::from_center_size(pos2(x + 12.0, cy), Vec2::splat(24.0)), channel_icon(ch, true), pal.muted);
-        x += 32.0;
+        // A thread in full view: "# general > thread name"
+        let parent = if side { None } else { guild.filter(|_| ch.is_thread()).and_then(|g| g.parent_of(ch)) };
+        if let Some(up) = parent {
+            icons::paint(&painter, Rect::from_center_size(pos2(x + 9.0, cy), Vec2::splat(20.0)), channel_icon(up, true), pal.channel);
+            x += 28.0;
+            let w = text_width(ui.ctx(), &up.name, fm(16.0)).min(200.0);
+            let r = Rect::from_min_size(pos2(x, cy - 12.0), vec2(w, 24.0));
+            let resp = ui.interact(r, ui.id().with(("hdr-up", &ch.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            text_fit(&painter, pos2(x, cy), Align2::LEFT_CENTER, &up.name, fm(16.0), if resp.hovered() { pal.header } else { pal.text }, 200.0);
+            if resp.clicked() {
+                acts.push(Action::SelectChannel(up.id.clone()));
+            }
+            x += w + 8.0;
+            icons::paint(&painter, Rect::from_center_size(pos2(x + 5.0, cy), Vec2::splat(12.0)), Icon::ChevronRight, pal.muted);
+            x += 18.0;
+        }
+        icons::paint(&painter, Rect::from_center_size(pos2(x + 9.0, cy), Vec2::splat(20.0)), channel_icon(ch, true), pal.channel);
+        x += 28.0;
     }
     let title = if is_dm { c.dm_title(ch) } else { ch.name.clone() };
-    let w = text_fit(&painter, pos2(x, cy), Align2::LEFT_CENTER, &title, fh(16.0), pal.header, 320.0);
-    x += w + 8.0;
-    if ch.kind == CH_DM {
-        if let Some(u) = ch.recipients.first() {
-            if u.bot {
-                x += tag(&painter, pos2(x, cy), "APP") + 8.0;
-            }
-        }
+    x += text_fit(&painter, pos2(x, cy), Align2::LEFT_CENTER, &title, fm(16.0), pal.header, (end - x - 8.0).clamp(20.0, 420.0)) + 8.0;
+    if ch.kind == CH_DM && ch.recipients.first().is_some_and(|u| u.bot) {
+        x += tag(&painter, pos2(x, cy), "APP") + 8.0;
     }
-
-    // Right-side buttons
-    let mut right = rect.right() - 16.0;
-    let mut btn = |ui: &mut Ui, icon: Icon, tip: &str, active: bool| -> egui::Response {
-        let r = Rect::from_center_size(pos2(right - 12.0, cy), Vec2::splat(24.0));
-        right -= 40.0;
-        let resp = ui.interact(r, ui.id().with(("hdr", tip)), Sense::click()).on_hover_text(tip);
-        let col = if active { pal.header } else if resp.hovered() { pal.text } else { pal.secondary };
-        icons::paint(ui.painter(), r, icon, col);
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        resp
-    };
-    let members_tip = if is_dm && ch.kind == CH_DM { "Show User Profile" } else { "Show Member List" };
-    let show_icon = if ch.kind == CH_DM { Icon::Person } else { Icon::People };
-    if btn(ui, show_icon, members_tip, c.show_members).clicked() {
-        acts.push(Action::ToggleMembers);
-    }
-    if btn(ui, Icon::Pin, "Pinned Messages (coming soon)", false).clicked() {
-        acts.push(Action::Toast("Pinned messages aren't built yet.".into()));
-    }
-    if !is_dm {
-        let muted = c.channel_muted(&ch.id);
-        if btn(ui, if muted { Icon::BellOff } else { Icon::Bell }, "Notification Settings", muted).clicked() {
-            acts.push(Action::Toast("Per-channel notification settings aren't built yet.".into()));
-        }
-    }
-    if c.on("JumpToTop") && btn(ui, Icon::ArrowUp, "Jump to first message", false).clicked() {
-        acts.push(Action::JumpToStart);
+    if side || ch.is_thread() || ch.is_forum() {
+        return;
     }
 
     // Topic
     if let Some(topic) = ch.topic.as_deref().filter(|t| !t.is_empty()) {
-        let room = right - x - 8.0;
+        let room = end - x - 16.0;
         if room > 60.0 {
-            painter.line_segment([pos2(x, cy - 12.0), pos2(x, cy + 12.0)], Stroke::new(1.0, pal.divider));
+            painter.circle_filled(pos2(x + 2.0, cy), 2.0, tint(0.2));
             x += 12.0;
             let preview = markup::plain_preview(topic, c);
-            text_fit(&painter, pos2(x, cy), Align2::LEFT_CENTER, &preview, f(14.0), pal.secondary, room - 12.0);
-            let r = Rect::from_min_max(pos2(x, rect.top()), pos2(right, rect.bottom()));
-            let resp = ui.interact(r, ui.id().with("topic"), Sense::click());
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
+            let w = text_fit(&painter, pos2(x, cy), Align2::LEFT_CENTER, &preview, f(14.0), pal.secondary, room - 12.0);
+            let r = Rect::from_min_max(pos2(x, rect.top() + 8.0), pos2(x + w, rect.bottom() - 8.0));
+            let resp = ui.interact(r, ui.id().with(("topic", &ch.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             if resp.clicked() {
                 acts.push(Action::OpenModal(Modal::Text { title: format!("#{}", ch.name), body: topic.to_owned(), mono: false }));
             }
         }
     } else if ch.kind == CH_DM {
-        if let Some(u) = ch.recipients.first() {
-            let pr = c.presence(&u.id);
-            if let Some(a) = pr.activity {
-                text_fit(&painter, pos2(x + 4.0, cy), Align2::LEFT_CENTER, &a, f(14.0), pal.secondary, (right - x - 8.0).max(0.0));
-            }
+        if let Some(a) = ch.recipients.first().and_then(|u| c.presence(&u.id).activity) {
+            text_fit(&painter, pos2(x + 4.0, cy), Align2::LEFT_CENTER, &a, f(14.0), pal.secondary, (end - x - 16.0).max(0.0));
+        }
+    }
+}
+
+/// The search field in the header. Enter runs the search.
+fn search_box(ui: &mut Ui, r: Rect, c: &Client, acts: &mut Vec<Action>) {
+    let pal = p();
+    let id = egui::Id::new("header-search");
+    let focused = ui.memory(|m| m.has_focus(id));
+    let border = if focused { pal.accent } else { tint(0.2) };
+    ui.painter().rect(r, 8.0, Color32::from_black_alpha(31), Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let mut text = c.more.search.text.clone();
+    let field = Rect::from_min_max(pos2(r.left() + 9.0, r.top() + 1.0), pos2(r.right() - 28.0, r.bottom() - 1.0));
+    let resp = ui.put(
+        field,
+        egui::TextEdit::singleline(&mut text)
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .hint_text(RichText::new("Search").color(pal.muted).font(f(14.0)))
+            .vertical_align(egui::Align::Center)
+            .font(f(14.0)),
+    );
+    if resp.changed() {
+        acts.push(Action::Do(Do::SearchText(text.clone())));
+    }
+    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !text.trim().is_empty() {
+        acts.push(Action::Do(Do::Search { offset: 0, oldest_first: false }));
+    }
+    let ir = Rect::from_center_size(pos2(r.right() - 16.0, r.center().y), Vec2::splat(16.0));
+    if text.is_empty() && !c.more.search.open {
+        icons::paint(ui.painter(), ir, Icon::Search, pal.muted);
+    } else {
+        let x = ui.interact(ir.expand(4.0), id.with("clear"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        icons::paint(ui.painter(), ir, Icon::Close, if x.hovered() { pal.header } else { pal.secondary });
+        if x.clicked() {
+            acts.push(Action::Do(Do::CloseSearch));
         }
     }
 }
@@ -116,10 +210,13 @@ pub fn channel_icon(ch: &Channel, visible: bool) -> Icon {
         return Icon::HashLock;
     }
     match ch.kind {
-        CH_VOICE | CH_STAGE => Icon::Speaker,
+        CH_VOICE => Icon::Speaker,
+        CH_STAGE => Icon::Stage,
         CH_ANNOUNCEMENT => Icon::Megaphone,
         CH_FORUM => Icon::Forum,
+        CH_MEDIA => Icon::Image,
         CH_DM | CH_GROUP_DM => Icon::At,
+        _ if ch.is_thread() => Icon::Thread,
         _ => {
             let private = ch.overwrites.iter().any(|o| !o.is_member && o.id == ch.guild_id.clone().unwrap_or_default() && o.deny & VIEW_CHANNEL != 0);
             if private { Icon::HashLock } else { Icon::Hash }
@@ -131,9 +228,37 @@ pub fn channel_icon(ch: &Channel, visible: bool) -> Icon {
 // Message list
 // ---------------------------------------------------------------------------
 
+/// Messages with the message box under them: the main chat, or a thread beside it.
+pub fn column(ui: &mut Ui, rect: Rect, c: &mut Client, ch: &Channel, acts: &mut Vec<Action>) {
+    // The box goes first, anchored to the bottom using last frame's height.
+    let h_id = egui::Id::new(("composer-h", &ch.id));
+    let prev_h: f32 = ui.data(|d| d.get_temp(h_id)).unwrap_or(64.0);
+    let top = rect.bottom() - prev_h;
+    let area = Rect::from_min_max(pos2(rect.left(), top), pos2(rect.right(), top + 900.0));
+    let mut cui = ui.new_child(UiBuilder::new().id_salt(("box", &ch.id)).max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
+    cui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    composer(&mut cui, c, ch, acts);
+    let used = cui.min_rect().height();
+    if (used - prev_h).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(h_id, used));
+        ui.ctx().request_discard("composer height changed");
+    }
+    let msg_r = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - used));
+    let mut mui = ui.new_child(UiBuilder::new().id_salt(("list", &ch.id)).max_rect(msg_r).layout(egui::Layout::top_down(egui::Align::Min)));
+    mui.set_clip_rect(msg_r.intersect(ui.clip_rect()));
+    messages(&mut mui, c, ch, acts);
+    // The typing line sits over the last bit of the list.
+    let strip = Rect::from_min_max(pos2(msg_r.left(), msg_r.bottom() - 24.0), pos2(msg_r.right() - 12.0, msg_r.bottom()));
+    typing_line(ui, c, ch, strip);
+}
+
+/// How far past the edges of the view messages are still drawn.
+const OVERDRAW: f32 = 600.0;
+
 pub fn messages(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action>) {
     let pal = p();
     let cid = ch.id.clone();
+    let view = ui.max_rect();
 
     // Make sure history is loaded.
     {
@@ -144,22 +269,33 @@ pub fn messages(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action
             c.send(Command::LoadMessages { channel_id: cid.clone(), before: None, after: None });
         }
     }
-    let (scroll_bottom, scroll_top, fix, old_h, old_off) = {
+    let (scroll_bottom, scroll_top, fix, old_h, old_off, target) = {
         let log = c.logs.entry(cid.clone()).or_default();
-        let r = (log.scroll_to_bottom, log.scroll_to_top, log.fix_offset, log.content_h, log.offset);
+        let target = log.scroll_to.clone().filter(|id| log.messages.iter().any(|m| m.id == *id));
+        if target.is_some() {
+            log.scroll_to = None;
+        }
+        let r = (log.scroll_to_bottom, log.scroll_to_top, log.fix_offset, log.content_h, log.offset, target);
         log.scroll_to_bottom = false;
         log.scroll_to_top = false;
         log.fix_offset = false;
         r
     };
+    // Writing something yourself means you've caught up.
+    let mine_last = c.logs.get(&cid).and_then(|l| l.messages.last()).is_some_and(|m| m.author.id == c.me_id());
+    if mine_last && c.more.keep_unread.as_deref() != Some(cid.as_str()) {
+        c.more.new_from.remove(&cid);
+    }
+    let new_from = c.more.new_from.get(&cid).copied();
+    let flash = c.more.flash.as_ref().filter(|(_, t)| t.elapsed() < Duration::from_secs(2)).map(|(id, _)| id.clone());
+    if flash.is_some() {
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+    }
 
     let mut editing = c.editing.take();
     let guild = ch.guild_id.as_deref().and_then(|g| c.guild(g));
-    let mut area = egui::ScrollArea::vertical()
-        .id_salt(("messages", &cid))
-        .auto_shrink(false)
-        .stick_to_bottom(true);
-    if scroll_bottom {
+    let mut area = egui::ScrollArea::vertical().id_salt(("messages", &cid)).auto_shrink(false).stick_to_bottom(true);
+    if scroll_bottom && target.is_none() {
         area = area.vertical_scroll_offset(1.0e7);
     } else if scroll_top {
         area = area.vertical_scroll_offset(0.0);
@@ -170,53 +306,87 @@ pub fn messages(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action
 
     let log = c.logs.get(&cid);
     let detached = log.is_some_and(|l| l.detached);
+    // The red line goes above the first message you haven't read.
+    let me = c.me_id();
+    let new_at = new_from.and_then(|n| log.and_then(|l| l.messages.iter().position(|m| snowflake(&m.id) > n && m.author.id != me)));
+    let mut new_y: Option<f32> = None;
     let out = area.show(ui, |ui| {
         let width = ui.available_width();
         ui.set_width(width);
+        ui.spacing_mut().item_spacing.y = 0.0;
         let Some(log) = log else { return };
+        let w_key = width.round() as i32;
         if log.reached_start {
-            channel_start(ui, c, ch);
+            channel_start(ui, c, ch, acts);
         } else {
-            ui.add_space(16.0);
-            ui.vertical_centered(|ui| {
-                ui.label(RichText::new(if log.loading || !log.loaded { "Loading messages…" } else { "Scroll up for older messages" }).color(pal.muted));
-            });
-            ui.add_space(16.0);
+            placeholders(ui);
         }
-        let mut prev: Option<&Message> = None;
         let quick_reply_id = c.quick_reply.and_then(|n| log.messages.iter().rev().filter(|m| !m.deleted).nth(n)).map(|m| m.id.clone());
         let reply_target = c.drafts.get(&cid).and_then(|d| d.reply.as_ref()).map(|r| r.message_id.clone());
-        for m in &log.messages {
-            if c.is_blocked(&m.author.id) {
-                if !c.on("NoBlockedMessages") {
-                    blocked_row(ui, m);
-                }
-                prev = Some(m);
-                continue;
+        let blocked = |m: &Message| c.is_blocked(&m.author.id);
+        let n = log.messages.len();
+        let mut i = 0;
+        let mut shown_until = 0;
+        while i < n {
+            let m = &log.messages[i];
+            let top = ui.cursor().top();
+            if new_at == Some(i) {
+                new_y = Some(top);
             }
-            // Day divider
+            // Rows far outside the view only take up their space.
+            let hid = ui.id().with(("row-h", &m.id));
+            let known = ui.data(|d| d.get_temp::<(i32, f32)>(hid)).filter(|(w, _)| *w == w_key).map(|(_, h)| h);
+            let being_edited = matches!(&editing, Some((id, _)) if *id == m.id);
+            if let Some(h) = known.filter(|_| !being_edited && !blocked(m)) {
+                if top + h < view.top() - OVERDRAW || top > view.bottom() + OVERDRAW {
+                    let (r, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+                    if target.as_ref() == Some(&m.id) {
+                        ui.scroll_to_rect(r, Some(egui::Align::Center));
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            let prev = i.checked_sub(1).map(|k| &log.messages[k]);
             let new_day = prev.is_none_or(|pm| local_day(&pm.timestamp) != local_day(&m.timestamp));
-            if new_day {
-                day_divider(ui, &m.timestamp);
+            if new_day || new_at == Some(i) {
+                divider(ui, new_day.then(|| long_date(&m.timestamp)), new_at == Some(i));
+            }
+            if i >= shown_until && blocked(m) {
+                let run = log.messages[i..].iter().take_while(|m| blocked(m)).count();
+                if c.on("NoBlockedMessages") || !blocked_row(ui, &m.id, run) {
+                    i += run;
+                    continue;
+                }
+                shown_until = i + run;
             }
             let group_start = new_day
+                || new_at == Some(i)
                 || m.is_reply()
                 || !matches!(m.kind, 0 | 19)
                 || prev.is_none_or(|pm| {
-                    pm.author.id != m.author.id
-                        || minutes_between(&pm.timestamp, &m.timestamp) > 7
-                        || !matches!(pm.kind, 0 | 19)
-                        || pm.deleted != m.deleted && false
+                    pm.author.id != m.author.id || minutes_between(&pm.timestamp, &m.timestamp) > 7 || !matches!(pm.kind, 0 | 19 | 20)
                 });
             let edit_text = match &mut editing {
                 Some((id, text)) if *id == m.id => Some(text),
                 _ => None,
             };
-            let highlight = Some(&m.id) == quick_reply_id.as_ref() || Some(&m.id) == reply_target.as_ref();
+            let highlight = Some(&m.id) == quick_reply_id.as_ref() || Some(&m.id) == reply_target.as_ref() || Some(&m.id) == flash.as_ref();
             message(ui, c, m, guild, group_start, edit_text, highlight, acts);
-            prev = Some(m);
+            let bottom = ui.cursor().top();
+            if !blocked(m) {
+                ui.data_mut(|d| d.insert_temp(hid, (w_key, bottom - top)));
+            }
+            if target.as_ref() == Some(&m.id) {
+                let r = Rect::from_min_max(pos2(view.left(), top), pos2(view.right(), bottom));
+                ui.scroll_to_rect(r, Some(egui::Align::Center));
+            }
+            i += 1;
         }
-        ui.add_space(if c.settings.compact { 12.0 } else { 20.0 });
+        if detached {
+            placeholders(ui);
+        }
+        ui.add_space(if c.settings.compact { 20.0 } else { 26.0 });
     });
     // Restore editing state (actions applied after the frame may change it).
     if c.editing.is_none() {
@@ -225,13 +395,65 @@ pub fn messages(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action
 
     let content_h = out.content_size.y;
     let offset = out.state.offset().y;
+    let view_h = out.inner_rect.height();
+    let gap = content_h - offset - view_h;
+    if target.is_some() {
+        ui.ctx().request_repaint();
+    }
+
+    // "12 new messages since 4:20 PM" across the top, until the red line is in view.
+    if let (Some(i), Some(log)) = (new_at, c.logs.get(&cid)) {
+        if new_y.is_some_and(|y| y < view.top()) {
+            let count = log.messages[i..].iter().filter(|m| m.author.id != c.me_id()).count();
+            let m = &log.messages[i];
+            let many = if count >= 50 { "50+".to_owned() } else { count.to_string() };
+            let mut text = format!("{many} new message{} since {}", if count == 1 { "" } else { "s" }, short_time(&m.timestamp));
+            if local_day(&m.timestamp) != local_day(&chrono::Local::now().to_rfc3339()) {
+                text += &format!(" on {}", long_date(&m.timestamp));
+            }
+            let bar = Rect::from_min_max(pos2(view.left() + 8.0, view.top()), pos2(view.right() - 16.0, view.top() + 32.0));
+            ui.painter().rect_filled(bar, egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 }, pal.accent);
+            let mark_w = text_width(ui.ctx(), "Mark As Read", fh(14.0)) + 48.0;
+            let mark = Rect::from_min_max(pos2(bar.right() - mark_w, bar.top()), bar.max);
+            let main = ui.interact(Rect::from_min_max(bar.min, pos2(mark.left(), bar.bottom())), ui.id().with(("new-bar", &cid)), Sense::click());
+            let done = ui.interact(mark, ui.id().with(("new-read", &cid)), Sense::click());
+            text_fit(ui.painter(), pos2(bar.left() + 16.0, bar.center().y), Align2::LEFT_CENTER, &text, fm(14.0), Color32::WHITE, bar.width() - mark_w - 24.0);
+            ui.painter().text(pos2(mark.right() - 40.0, bar.center().y), Align2::RIGHT_CENTER, "Mark As Read", fh(14.0), Color32::WHITE);
+            icons::paint(ui.painter(), Rect::from_center_size(pos2(mark.right() - 24.0, bar.center().y), Vec2::splat(16.0)), Icon::Check, Color32::WHITE);
+            if main.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                acts.push(Action::Do(Do::Jump { channel_id: cid.clone(), message_id: m.id.clone() }));
+            }
+            if done.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                acts.push(Action::Do(Do::ClearNew(cid.clone())));
+            }
+        }
+    }
+    // "You're viewing older messages" near the bottom, when you're far back.
+    if (detached || gap > view_h * 3.0) && !fix && old_h > 0.0 {
+        let w = (view.width() - 32.0).min(420.0);
+        let bar = Rect::from_min_size(pos2(view.center().x - w / 2.0, view.bottom() - 28.0 - 44.0), vec2(w, 44.0));
+        let resp = ui.interact(bar, ui.id().with(("to-present", &cid)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        ui.painter().add(egui::epaint::Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(80) }.as_shape(bar, 16.0));
+        ui.painter().rect(bar, 16.0, pal.floating, Stroke::new(1.0, tint(0.2)), egui::StrokeKind::Inside);
+        ui.painter().text(pos2(bar.left() + 16.0, bar.center().y), Align2::LEFT_CENTER, "You're viewing older messages", fm(14.0), pal.text);
+        let label = "Jump To Present";
+        let bw = text_width(ui.ctx(), label, fh(14.0)) + 16.0;
+        let b = Rect::from_center_size(pos2(bar.right() - 12.0 - bw / 2.0, bar.center().y), vec2(bw, 28.0));
+        if resp.hovered() {
+            ui.painter().rect_filled(b, 8.0, tint(0.122));
+        }
+        ui.painter().text(b.center(), Align2::CENTER_CENTER, label, fh(14.0), pal.header);
+        if resp.clicked() {
+            acts.push(Action::JumpToPresent(cid.clone()));
+        }
+    }
+
+    let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
     if let Some(log) = c.logs.get_mut(&cid) {
         if fix {
             // Next frame: shift by the height that was added.
             log.offset = old_off + (content_h - old_h).max(0.0);
-            log.fix_offset = content_h > old_h + 1.0 && (content_h - old_h) > 0.0 && old_h > 0.0 && false;
             if content_h > old_h + 1.0 {
-                log.offset = old_off + (content_h - old_h);
                 log.fix_offset = true;
                 log.content_h = content_h;
                 return;
@@ -239,20 +461,56 @@ pub fn messages(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action
         }
         log.content_h = content_h;
         log.offset = offset;
+        // Reading the newest message marks the channel read.
+        if log.loaded && !detached && gap < 40.0 && focused && target.is_none() {
+            acts.push(Action::Do(Do::Seen(cid.clone())));
+        }
     }
     // Infinite scroll
-    if offset < 300.0 && out.content_size.y > out.inner_rect.height() {
-        acts.push(Action::LoadOlder);
+    if offset < 300.0 && content_h > view_h {
+        acts.push(Action::LoadOlder(ch.id.clone()));
     }
-    if detached && offset + out.inner_rect.height() > content_h - 300.0 {
-        acts.push(Action::LoadNewer);
+    if detached && gap < 300.0 {
+        acts.push(Action::LoadNewer(ch.id.clone()));
     }
 }
 
-fn channel_start(ui: &mut Ui, c: &Client, ch: &Channel) {
+/// Grey shapes standing in for messages that are still loading.
+fn placeholders(ui: &mut Ui) {
     let pal = p();
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 420.0), Sense::hover());
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    let mut y = r.top() + 17.0;
+    for (name, lines) in [(96.0, [0.62, 0.0]), (132.0, [0.48, 0.71]), (80.0, [0.35, 0.0]), (110.0, [0.66, 0.42]), (124.0, [0.54, 0.0])] {
+        let left = r.left() + 72.0;
+        ui.painter().circle_filled(pos2(r.left() + 36.0, y + 20.0), 20.0, pal.hover);
+        ui.painter().rect_filled(Rect::from_min_size(pos2(left, y + 3.0), vec2(name, 16.0)), 8.0, pal.selected);
+        y += 26.0;
+        for l in lines.into_iter().filter(|l| *l > 0.0) {
+            ui.painter().rect_filled(Rect::from_min_size(pos2(left, y), vec2((r.width() - 120.0).min(560.0) * l, 16.0)), 8.0, pal.hover);
+            y += 22.0;
+        }
+        y += 26.0;
+    }
+}
+
+/// What's above the very first message.
+fn channel_start(ui: &mut Ui, c: &Client, ch: &Channel, acts: &mut Vec<Action>) {
+    let pal = p();
+    if ch.is_thread() {
+        return super::threads::start(ui, c, ch, acts);
+    }
     ui.add_space(16.0);
     let left = ui.min_rect().left() + 16.0;
+    let room = ui.available_width() - 32.0;
+    let line = |ui: &mut Ui, text: String, font: egui::FontId, color: Color32| {
+        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| {
+            ui.set_max_width(room);
+            ui.add(egui::Label::new(RichText::new(text).font(font).color(color)).wrap());
+        });
+    };
     match ch.kind {
         CH_DM => {
             let Some(u) = ch.recipients.first() else { return };
@@ -260,91 +518,181 @@ fn channel_start(ui: &mut Ui, c: &Client, ch: &Channel) {
             let ar = Rect::from_min_size(pos2(left, r.top()), Vec2::splat(80.0));
             avatar(ui, ar, &u.avatar_url_sized(160, c.on("AlwaysAnimate")), u.display_name(), None, pal.chat, false);
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(RichText::new(c.display_name(u, None)).font(fh(32.0)).color(pal.header));
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(RichText::new(&u.username).font(fm(20.0)).color(pal.header));
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(RichText::new(format!("This is the beginning of your direct message history with {}.", c.display_name(u, None))).color(pal.secondary));
-            });
+            line(ui, c.display_name(u, None), fh(32.0), pal.header);
+            ui.add_space(4.0);
+            line(ui, u.username.clone(), fm(24.0), pal.header);
+            ui.add_space(12.0);
+            line(ui, format!("This is the beginning of your direct message history with {}.", c.display_name(u, None)), f(16.0), pal.secondary);
         }
         CH_GROUP_DM => {
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(RichText::new(c.dm_title(ch)).font(fh(32.0)).color(pal.header));
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(RichText::new(format!("Welcome to the beginning of the {} group.", c.dm_title(ch))).color(pal.secondary));
-            });
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::hover());
+            paint_image(ui, Rect::from_min_size(pos2(left, r.top()), Vec2::splat(80.0)), 40.0, ch.group_icon_url().as_deref(), &ch.dm_title(), pal.accent);
+            ui.add_space(8.0);
+            line(ui, c.dm_title(ch), fh(32.0), pal.header);
+            ui.add_space(8.0);
+            line(ui, format!("Welcome to the beginning of the {} group.", c.dm_title(ch)), f(16.0), pal.secondary);
         }
         _ => {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 68.0), Sense::hover());
             let circle = Rect::from_min_size(pos2(left, r.top()), Vec2::splat(68.0));
-            ui.painter().circle_filled(circle.center(), 34.0, pal.selected);
-            icons::paint(ui.painter(), circle.shrink(17.0), channel_icon(ch, true), pal.header);
+            ui.painter().circle_filled(circle.center(), 34.0, tint(0.2));
+            icons::paint(ui.painter(), Rect::from_center_size(circle.center(), Vec2::splat(44.0)), channel_icon(ch, true), pal.header);
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(RichText::new(format!("Welcome to #{}!", ch.name)).font(fh(32.0)).color(pal.header));
-            });
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                ui.label(RichText::new(format!("This is the start of the #{} channel.", ch.name)).color(pal.secondary));
-            });
+            line(ui, format!("Welcome to #{}!", ch.name), fh(32.0), pal.header);
+            ui.add_space(8.0);
+            let topic = ch.topic.as_deref().map(|t| markup::plain_preview(t, c)).unwrap_or_default();
+            line(ui, format!("This is the start of the #{} channel. {topic}", ch.name), f(16.0), pal.secondary);
         }
     }
-    ui.add_space(16.0);
-}
-
-fn day_divider(ui: &mut Ui, ts: &str) {
-    let pal = p();
-    ui.add_space(12.0);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 13.0), Sense::hover());
-    let text = long_date(ts);
-    let w = text_width(ui.ctx(), &text, fm(12.0)) + 8.0;
-    let cy = r.center().y;
-    let cx = r.center().x;
-    let line = Stroke::new(1.0, pal.divider);
-    ui.painter().line_segment([pos2(r.left() + 16.0, cy), pos2(cx - w / 2.0, cy)], line);
-    ui.painter().line_segment([pos2(cx + w / 2.0, cy), pos2(r.right() - 14.0, cy)], line);
-    ui.painter().text(pos2(cx, cy), Align2::CENTER_CENTER, text, fm(12.0), pal.muted);
-    ui.add_space(4.0);
-}
-
-fn blocked_row(ui: &mut Ui, m: &Message) {
-    let pal = p();
-    let _ = m;
     ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.add_space(72.0);
-        ui.label(RichText::new("1 Blocked Message").font(f(14.0)).color(pal.muted));
-    });
-    ui.add_space(4.0);
 }
 
-fn system_text(m: &Message, name: &str) -> Option<(Icon, String, Color32)> {
+/// The line between days, the red "NEW" line, or both at once.
+fn divider(ui: &mut Ui, date: Option<String>, new: bool) {
     let pal = p();
+    let (above, below) = if date.is_some() { (24.0, 8.0) } else { (4.0, 4.0) };
+    ui.add_space(above);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    let cy = r.center().y;
+    let (x0, x1) = (r.left() + 16.0, r.right() - 14.0);
+    let line = Stroke::new(1.0, if new { pal.red } else { tint(0.122) });
+    match date {
+        Some(text) => {
+            let w = text_width(ui.ctx(), &text, fh(12.0)) + 8.0;
+            let cx = (x0 + x1) / 2.0;
+            ui.painter().line_segment([pos2(x0, cy), pos2(cx - w / 2.0, cy)], line);
+            ui.painter().line_segment([pos2(cx + w / 2.0, cy), pos2(x1, cy)], line);
+            ui.painter().text(pos2(cx, cy), Align2::CENTER_CENTER, text, fh(12.0), if new { pal.red } else { pal.muted });
+        }
+        None => {
+            ui.painter().line_segment([pos2(x0, cy), pos2(x1, cy)], line);
+        }
+    }
+    if new {
+        let b = Rect::from_min_max(pos2(x1 - 30.0, cy - 6.5), pos2(x1, cy + 6.5));
+        ui.painter().rect_filled(b, egui::CornerRadius { nw: 0, sw: 0, ne: 4, se: 4 }, pal.red);
+        ui.painter().add(Shape::convex_polygon(vec![pos2(b.left(), b.top()), pos2(b.left(), b.bottom()), pos2(b.left() - 7.0, cy)], pal.red, Stroke::NONE));
+        ui.painter().text(b.center() - vec2(1.5, 0.0), Align2::CENTER_CENTER, "NEW", fh(10.0), Color32::WHITE);
+    }
+    ui.add_space(below);
+}
+
+/// "3 Blocked Messages — Show Messages". Returns whether they're being shown.
+fn blocked_row(ui: &mut Ui, first: &str, n: usize) -> bool {
+    let pal = p();
+    let id = ui.id().with(("blocked", first));
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let s = if n == 1 { "" } else { "s" };
+    ui.add_space(6.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(if resp.hovered() { 20 } else { 10 }));
+    let cy = r.center().y;
+    icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 36.0, cy), Vec2::splat(16.0)), Icon::Close, pal.muted);
+    let w = text_fit(ui.painter(), pos2(r.left() + 72.0, cy), Align2::LEFT_CENTER, &format!("{n} Blocked Message{s} — "), fm(12.0), pal.muted, 300.0);
+    let act = format!("{} Message{s}", if open { "Hide" } else { "Show" });
+    text_fit(ui.painter(), pos2(r.left() + 72.0 + w, cy), Align2::LEFT_CENTER, &act, fm(12.0), if resp.hovered() { pal.header } else { pal.secondary }, 200.0);
+    ui.add_space(6.0);
+    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    open
+}
+
+/// A piece of a system message.
+enum Part {
+    Plain(String),
+    /// The person it's about; opens their profile.
+    Name(String),
+    Bold(String),
+    /// White, underlined on hover.
+    Go(String, Goes),
+}
+
+#[derive(Clone)]
+enum Goes {
+    Message(String),
+    Pins,
+    Thread(String),
+    Threads,
+}
+
+fn system_text(m: &Message, name: &str) -> Option<(Icon, Color32, Vec<Part>)> {
+    use Part::*;
+    let pal = p();
+    let who = || Name(name.to_owned());
+    let t = |s: &str| Plain(s.to_owned());
+    let other = || Bold(m.mentions.first().map(|u| u.display_name().to_owned()).unwrap_or_else(|| "someone".into()));
+    let alone = m.mentions.first().is_none_or(|u| u.id == m.author.id);
+    let pink = Color32::from_rgb(255, 115, 250);
     let s = match m.kind {
-        1 => (Icon::Plus, format!("{name} added someone to the group."), pal.green),
-        2 => (Icon::Close, format!("{name} left the group."), pal.red),
-        3 => (Icon::Phone, format!("{name} started a call."), pal.green),
-        4 => (Icon::Pencil, format!("{name} changed the channel name: {}", m.content), pal.muted),
-        5 => (Icon::Pencil, format!("{name} changed the channel icon."), pal.muted),
-        6 => (Icon::Pin, format!("{name} pinned a message to this channel."), pal.muted),
-        7 => (Icon::ArrowDown, format!("{name} joined the server."), pal.green),
-        8..=11 => (Icon::Crown, format!("{name} boosted the server!"), Color32::from_rgb(255, 115, 250)),
-        12 => (Icon::Megaphone, format!("{name} added a channel follower."), pal.muted),
-        18 => (Icon::Thread, format!("{name} started a thread: {}", m.content), pal.muted),
+        1 => (Icon::ArrowRight, pal.green, vec![who(), t(" added "), other(), t(" to the group.")]),
+        2 if alone => (Icon::ArrowLeft, pal.red, vec![who(), t(" left the group.")]),
+        2 => (Icon::ArrowLeft, pal.red, vec![who(), t(" removed "), other(), t(" from the group.")]),
+        3 => (Icon::Phone, pal.green, vec![who(), t(" started a call.")]),
+        4 => (Icon::Pencil, pal.muted, vec![who(), t(" changed the channel name: "), Bold(m.content.clone())]),
+        5 => (Icon::Pencil, pal.muted, vec![who(), t(" changed the channel icon.")]),
+        6 => {
+            let msg = Go("a message".into(), Goes::Message(m.reply_id.clone().unwrap_or_default()));
+            (Icon::Pin, pal.muted, vec![who(), t(" pinned "), msg, t(" to this channel. See all "), Go("pinned messages".into(), Goes::Pins), t(".")])
+        }
+        7 => (Icon::ArrowRight, pal.green, vec![who(), t(" joined the server.")]),
+        8 => (Icon::Crown, pink, vec![who(), t(" just boosted the server!")]),
+        9..=11 => {
+            let level = format!("Level {}!", m.kind - 8);
+            (Icon::Crown, pink, vec![who(), t(" just boosted the server! It has reached "), Bold(level)])
+        }
+        12 => {
+            let text = " to this channel. Its updates will show up here.";
+            (Icon::Megaphone, pal.muted, vec![who(), t(" has added "), Bold(m.content.clone()), t(text)])
+        }
+        18 => {
+            let thread = Go(m.content.clone(), Goes::Thread(m.reply_channel.clone().unwrap_or_default()));
+            (Icon::Thread, pal.muted, vec![who(), t(" started a thread: "), thread, t(". See all "), Go("threads".into(), Goes::Threads), t(".")])
+        }
         _ => return None,
     };
     Some(s)
+}
+
+/// Draw a system message's line. Returns its right edge.
+#[allow(clippy::too_many_arguments)]
+fn system_line(ui: &mut Ui, c: &Client, m: &Message, parts: Vec<Part>, name_color: Color32, mut x: f32, cy: f32, max_x: f32, acts: &mut Vec<Action>) -> f32 {
+    let pal = p();
+    for (i, part) in parts.into_iter().enumerate() {
+        let (text, font, color) = match &part {
+            Part::Plain(s) => (s, f(16.0), pal.secondary),
+            Part::Name(s) => (s, fm(16.0), name_color),
+            Part::Bold(s) | Part::Go(s, _) => (s, fm(16.0), pal.header),
+        };
+        if text.is_empty() || max_x - x < 8.0 {
+            continue;
+        }
+        let w = text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, text, font, color, max_x - x);
+        if matches!(part, Part::Name(_) | Part::Go(..)) {
+            let r = Rect::from_min_max(pos2(x, cy - 11.0), pos2(x + w, cy + 11.0));
+            let resp = ui.interact(r, ui.id().with(("sys", &m.id, i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            if resp.hovered() {
+                ui.painter().line_segment([pos2(x, cy + 9.0), pos2(x + w, cy + 9.0)], Stroke::new(1.0, color));
+            }
+            if resp.clicked() {
+                let cid = m.channel_id.clone();
+                let corner = pos2(ui.clip_rect().right() - 8.0, ui.clip_rect().top());
+                acts.push(match &part {
+                    Part::Go(_, Goes::Message(id)) => Action::Do(Do::Jump { channel_id: cid, message_id: id.clone() }),
+                    Part::Go(_, Goes::Pins) => Action::Do(Do::Popover(Popover::Pins { channel_id: cid, anchor: corner })),
+                    Part::Go(_, Goes::Threads) => Action::Do(Do::Popover(Popover::Threads { channel_id: cid, search: String::new(), anchor: corner })),
+                    Part::Go(_, Goes::Thread(id)) => Action::Do(Do::OpenThread { id: id.clone(), beside: true }),
+                    _ => Action::OpenProfile { user_id: m.author.id.clone(), guild_id: m.guild_id.clone(), anchor: pos2(r.right() + 8.0, r.top()) },
+                });
+            }
+            if matches!(part, Part::Name(_)) {
+                resp.context_menu(|ui| super::popups::user_menu(ui, c, &m.author, m.guild_id.as_deref(), acts));
+            }
+        }
+        x += w;
+    }
+    x
 }
 
 /// One message row (cozy or compact).
@@ -392,12 +740,14 @@ fn message(
     let mut name_click: Option<Rect> = None;
 
     // System messages
-    if let Some((icon, text, col)) = system_text(m, &name) {
+    if let Some((icon, col, parts)) = system_text(m, &name) {
         ui.add_space(2.0);
         let (r, _) = ui.allocate_exact_size(vec2(full.width(), 22.0), Sense::hover());
         icons::paint(ui.painter(), Rect::from_center_size(pos2(left + 36.0, r.center().y), Vec2::splat(16.0)), icon, col);
-        let w = text_fit(ui.painter(), pos2(content_left, r.center().y), Align2::LEFT_CENTER, &text, f(16.0), pal.secondary, content_w);
-        ui.painter().text(pos2(content_left + w + 8.0, r.center().y), Align2::LEFT_CENTER, format_stamp(&m.timestamp), f(12.0), pal.muted);
+        let stamp = format_stamp(&m.timestamp);
+        let room = right - 48.0 - text_width(ui.ctx(), &stamp, fm(12.0)) - 4.0;
+        let x = system_line(ui, c, m, parts, name_color, content_left, r.center().y, room, acts);
+        ui.painter().text(pos2(x + 4.0, r.center().y + 1.0), Align2::LEFT_CENTER, stamp, fm(12.0), pal.channel);
         ui.add_space(2.0);
         finish_row(ui, c, m, row_id, row_resp, bg_slot, top, left, right, false, false, highlight, acts);
         return;
@@ -446,8 +796,8 @@ fn message(
         x += nw + 4.0;
         x = name_extras(ui, c, m, guild, x, cy);
         let stamp = format_stamp(&m.timestamp);
-        let sw = text_fit(ui.painter(), pos2(x + 2.0, cy + 1.0), Align2::LEFT_CENTER, &stamp, f(12.0), pal.muted, 300.0);
-        let sr = Rect::from_min_size(pos2(x + 2.0, line.top()), vec2(sw, 22.0));
+        let sw = text_fit(ui.painter(), pos2(x, cy + 1.0), Align2::LEFT_CENTER, &stamp, fm(12.0), pal.channel, 300.0);
+        let sr = Rect::from_min_size(pos2(x, line.top()), vec2(sw, 22.0));
         if ui.rect_contains_pointer(sr) {
             egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), row_id.with("stamp"), egui::PopupAnchor::Pointer)
                 .show(|ui| ui.label(full_stamp(&m.timestamp)));
@@ -477,7 +827,7 @@ fn message(
         ui.painter().text(pos2(x + nw + 4.0, cy), Align2::LEFT_CENTER, ":", fm(16.0), name_color);
     } else if !group_start {
         if ui.rect_contains_pointer(row_guess) {
-            ui.painter().text(pos2(left + 36.0, content_top + 11.0), Align2::CENTER_CENTER, short_time(&m.timestamp), f(11.0), pal.muted);
+            ui.painter().text(pos2(left + 60.0, content_top + 11.0), Align2::RIGHT_CENTER, short_time(&m.timestamp), fm(11.0), pal.channel);
         }
     }
 
@@ -543,8 +893,12 @@ fn finish_row(
     let hovered = (ui.rect_contains_pointer(row) || over_bar) && ui.ctx().dragged_id().is_none();
     let menu_open = egui::Popup::is_id_open(ui.ctx(), row_id.with("more-menu")) || row_resp.context_menu_opened();
     if mentioned || highlight {
-        let (bgc, bar) = if highlight { (pal.mention_pill.gamma_multiply(0.6), pal.accent) } else { (pal.mention_row, pal.mention_bar) };
-        let bgc = if hovered { bgc.gamma_multiply(1.2) } else { bgc };
+        // Replied-to and jumped-to rows are blurple; rows that mention you are amber.
+        let (bgc, bar) = if highlight {
+            (pal.accent.gamma_multiply(if hovered { 0.122 } else { 0.161 }), pal.accent)
+        } else {
+            (if hovered { pal.mention_row.gamma_multiply(0.5) } else { pal.mention_row }, pal.mention_bar)
+        };
         ui.painter().set(bg_slot, Shape::rect_filled(row, 0.0, bgc));
         ui.painter().rect_filled(Rect::from_min_size(row.min, vec2(2.0, row.height())), 0.0, bar);
     } else if m.deleted {
@@ -648,18 +1002,17 @@ fn full_stamp(ts: &str) -> String {
 fn reply_preview(ui: &mut Ui, c: &Client, m: &Message, guild: Option<&Guild>, r: Rect, acts: &mut Vec<Action>) {
     let pal = p();
     let left = r.left();
-    // The spine
-    let spine = Stroke::new(2.0, pal.grey.gamma_multiply(0.6));
+    let cy = r.top() + 9.0;
+    // The spine from the avatar up to the preview.
+    let spine = Stroke::new(2.0, if pal.light { Color32::from_gray(196) } else { Color32::from_rgb(0x47, 0x48, 0x51) });
     let x0 = left + 36.0;
-    let y0 = r.bottom() + 2.0;
-    let y1 = r.center().y;
     let x1 = left + 68.0;
-    ui.painter().add(Shape::line(
-        vec![pos2(x0, y0), pos2(x0, y1 + 6.0), pos2(x0 + 1.5, y1 + 1.5), pos2(x0 + 6.0, y1), pos2(x1, y1)],
-        spine,
-    ));
+    ui.painter().add(Shape::line(vec![pos2(x0, r.bottom() + 1.0), pos2(x0, cy + 6.0), pos2(x0 + 1.8, cy + 1.8), pos2(x0 + 6.0, cy), pos2(x1, cy)], spine));
     let mut x = left + 72.0;
-    let cy = r.center().y;
+    let max_x = r.right() - 48.0;
+    let hit = Rect::from_min_max(pos2(x, r.top()), pos2(max_x, r.top() + 18.0));
+    let resp = ui.interact(hit, ui.id().with(("reply", &m.id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+    let _ = guild;
 
     let target: Option<(User, String, String)> = m.reply_to.clone().or_else(|| {
         let key = format!("reply:{}", m.reply_id.as_deref().unwrap_or(""));
@@ -672,15 +1025,17 @@ fn reply_preview(ui: &mut Ui, c: &Client, m: &Message, guild: Option<&Guild>, r:
             x += 20.0;
             let pinged = m.mentions.iter().any(|x| x.id == u.id);
             let name = format!("{}{}", if pinged { "@" } else { "" }, c.display_name(&u, None));
-            let col = guild.and_then(|_| None::<Color32>).unwrap_or(pal.header);
-            let nw = text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, &name, fm(14.0), col, 200.0);
-            x += nw + 4.0;
+            x += text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, &name, fm(14.0), pal.header.gamma_multiply(0.64), 200.0) + 4.0;
             if c.on("ReplyTimestamp") && !ts.is_empty() {
-                let tw = text_fit(ui.painter(), pos2(x, cy + 1.0), Align2::LEFT_CENTER, &short_time(&ts), f(11.0), pal.muted, 80.0);
-                x += tw + 6.0;
+                x += text_fit(ui.painter(), pos2(x, cy + 1.0), Align2::LEFT_CENTER, &short_time(&ts), f(11.0), pal.muted, 80.0) + 6.0;
             }
-            let preview = if content.is_empty() { "Click to see attachment".to_owned() } else { markup::plain_preview(&content, c) };
-            text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, &preview, f(14.0), pal.secondary, (r.right() - x - 48.0).max(10.0));
+            let col = if resp.hovered() { pal.header } else { pal.secondary };
+            if content.is_empty() {
+                let w = text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, "Click to see attachment", f(14.0), col, (max_x - x - 24.0).max(10.0));
+                icons::paint(ui.painter(), Rect::from_center_size(pos2(x + w + 14.0, cy), Vec2::splat(16.0)), Icon::Image, col);
+            } else {
+                text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, &markup::plain_preview(&content, c), f(14.0), col, (max_x - x).max(10.0));
+            }
         }
         None => {
             if c.on("ValidReply") {
@@ -698,15 +1053,13 @@ fn reply_preview(ui: &mut Ui, c: &Client, m: &Message, guild: Option<&Guild>, r:
             ui.painter().circle_filled(circle.center(), 8.0, pal.selected);
             icons::paint(ui.painter(), circle.shrink(3.0), Icon::Reply, pal.muted);
             x += 20.0;
-            ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, "Original message was deleted", egui::FontId::proportional(14.0), pal.muted);
+            ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, "Original message was deleted", f(14.0), pal.muted);
         }
     }
-    let resp = ui.interact(Rect::from_min_max(pos2(left + 72.0, r.top()), pos2(r.right() - 48.0, r.bottom())), ui.id().with(("reply", &m.id)), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
     if resp.clicked() {
-        acts.push(Action::Toast("Jumping to replies in older history isn't built yet.".into()));
+        if let Some(rid) = &m.reply_id {
+            acts.push(Action::Do(Do::Jump { channel_id: m.reply_channel.clone().unwrap_or(m.channel_id.clone()), message_id: rid.clone() }));
+        }
     }
 }
 
@@ -771,7 +1124,7 @@ fn message_body(ui: &mut Ui, c: &Client, m: &Message, guild: Option<&Guild>, edi
             ui.label(RichText::new(text).font(f(15.0)).color(pal.text));
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Translated from {from} · ")).font(f(11.0)).color(pal.muted));
+            ui.label(RichText::new(format!("Translated from {} · ", super::translate::lang_name(from))).font(f(11.0)).color(pal.muted));
             if ui.link(RichText::new("Dismiss").font(f(11.0))).clicked() {
                 acts.push(Action::Translate(m.clone()));
             }
@@ -830,7 +1183,22 @@ fn message_body(ui: &mut Ui, c: &Client, m: &Message, guild: Option<&Guild>, edi
     }
 
     for s in &m.stickers {
-        ui.label(RichText::new(format!("[sticker: {s}]")).color(pal.muted));
+        let (r, resp) = ui.allocate_exact_size(Vec2::splat(160.0), Sense::hover());
+        if ui.is_rect_visible(r) {
+            match s.url(320) {
+                Some(url) => {
+                    egui::Image::new(url).paint_at(ui, r);
+                }
+                None if crate::lottie::sticker(ui, r, &s.id, match c.settings.extra.sticker_animation { 0 => true, 1 => resp.hovered(), _ => false }, c.demo) => {}
+                None => {
+                    // Shown until the animation has loaded, or if it can't be drawn.
+                    ui.painter().rect_filled(r, 8.0, tint(0.078));
+                    icons::paint(ui.painter(), Rect::from_center_size(r.center() - vec2(0.0, 12.0), Vec2::splat(48.0)), Icon::Sticker, pal.muted);
+                    text_fit(ui.painter(), r.center() + vec2(0.0, 32.0), Align2::CENTER_CENTER, &s.name, fm(14.0), pal.secondary, 144.0);
+                }
+            }
+        }
+        resp.on_hover_text(&s.name);
     }
 
     if m.flags & FLAG_EPHEMERAL != 0 {
@@ -846,6 +1214,9 @@ fn message_body(ui: &mut Ui, c: &Client, m: &Message, guild: Option<&Guild>, edi
 
     if !m.reactions.is_empty() {
         reactions(ui, c, m, acts);
+    }
+    if m.thread.is_some() {
+        super::threads::embed(ui, c, m, width, acts);
     }
 }
 
@@ -960,8 +1331,7 @@ fn attachment(ui: &mut Ui, c: &Client, m: &Message, a: &Attachment, width: f32, 
     let voice = m.flags & FLAG_VOICE_MESSAGE != 0;
     let w = width.min(432.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, 72.0), Sense::hover());
-    ui.painter().rect_filled(rect, 8.0, pal.sidebar);
-    ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, pal.divider), egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 8.0, pal.floating, Stroke::new(1.0, tint(0.122)), egui::StrokeKind::Inside);
     let icon = if voice || a.is_audio() { Icon::Mic } else { Icon::File };
     icons::paint(ui.painter(), Rect::from_min_size(rect.min + vec2(14.0, 18.0), vec2(28.0, 36.0)), icon, pal.accent);
     let tx = rect.left() + 52.0;
@@ -1153,53 +1523,51 @@ fn reactions(ui: &mut Ui, c: &Client, m: &Message, acts: &mut Vec<Action>) {
             let key = (m.id.clone(), r.emoji.api_form());
             let who = if c.on("WhoReacted") { c.reactors.get(&key) } else { None };
             let count = r.count.to_string();
-            let tw = text_width(ui.ctx(), &count, fm(14.0));
+            let tw = text_width(ui.ctx(), &count, fh(14.0));
             let faces = who.map(|w| w.len().min(3)).unwrap_or(0) as f32;
-            let w = 8.0 + 16.0 + 6.0 + tw + 8.0 + if faces > 0.0 { faces * 12.0 + 8.0 } else { 0.0 };
-            let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+            let w = 7.0 + 20.0 + 6.0 + tw + 7.0 + if faces > 0.0 { faces * 12.0 + 8.0 } else { 0.0 };
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+            let hov = resp.hovered();
             let (bg, border) = if r.me {
                 (pal.accent.gamma_multiply(0.15), pal.accent)
-            } else if resp.hovered() {
-                (pal.hover, pal.grey)
             } else {
-                (pal.sidebar, Color32::TRANSPARENT)
+                (tint(if hov { 0.122 } else { 0.078 }), if hov { tint(0.2) } else { Color32::TRANSPARENT })
             };
-            ui.painter().rect_filled(rect, 8.0, bg);
-            ui.painter().rect_stroke(rect, 8.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
-            let er = Rect::from_center_size(pos2(rect.left() + 16.0, rect.center().y), Vec2::splat(16.0));
+            ui.painter().rect(rect, 8.0, bg, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+            let er = Rect::from_center_size(pos2(rect.left() + 17.0, rect.center().y), Vec2::splat(20.0));
             let url = r.emoji.image_url().unwrap_or_else(|| twemoji_url(&r.emoji.name));
             if ui.is_rect_visible(er) {
                 egui::Image::new(url).paint_at(ui, er);
             }
             let tc = if r.me { pal.mention_text } else { pal.secondary };
-            ui.painter().text(pos2(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, &count, fm(14.0), tc);
+            ui.painter().text(pos2(rect.left() + 33.0, rect.center().y), Align2::LEFT_CENTER, &count, fh(14.0), tc);
             if let Some(list) = who {
-                let mut x = rect.left() + 30.0 + tw + 8.0;
+                let mut x = rect.left() + 33.0 + tw + 6.0;
                 for u in list.iter().take(3) {
                     let ar = Rect::from_center_size(pos2(x + 8.0, rect.center().y), Vec2::splat(16.0));
-                    ui.painter().circle_filled(ar.center(), 9.0, bg);
+                    ui.painter().circle_filled(ar.center(), 9.0, pal.chat);
                     paint_image(ui, ar, 8.0, Some(&u.avatar_url_sized(32, false)), u.display_name(), pal.selected);
                     x += 12.0;
                 }
             }
-            if resp.hovered() {
-                if c.on("WhoReacted") && who.is_none() {
+            if hov {
+                // The tooltip names the first few people.
+                if !c.reactors.contains_key(&key) && !c.demo {
                     acts.push(Action::FetchOnce(
                         format!("reactors:{}:{}", m.id, r.emoji.api_form()),
                         Command::FetchReactors { channel_id: m.channel_id.clone(), message_id: m.id.clone(), emoji: r.emoji.api_form() },
                     ));
                 }
-                let name = if r.emoji.id.is_some() { format!(":{}:", r.emoji.name) } else { r.emoji.name.clone() };
-                let tip = match who {
-                    Some(list) if !list.is_empty() => {
-                        let names: Vec<String> = list.iter().take(6).map(|u| c.display_name(u, None)).collect();
-                        let more = list.len().saturating_sub(6);
-                        if more > 0 { format!("{} and {more} others reacted with {name}", names.join(", ")) } else { format!("{} reacted with {name}", names.join(", ")) }
-                    }
-                    _ => format!("{} reacted with {name}", r.count),
+                let name = match (&r.emoji.id, emojis::get(&r.emoji.name).and_then(|e| e.shortcode())) {
+                    (Some(_), _) => format!(":{}:", r.emoji.name),
+                    (None, Some(code)) => format!(":{code}:"),
+                    (None, None) => r.emoji.name.clone(),
                 };
+                let names: Vec<String> = c.reactors.get(&key).map(|l| l.iter().take(3).map(|u| c.display_name(u, None)).collect()).unwrap_or_default();
+                let tip = reacted_by(&name, &names, r.count as usize);
                 egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::new(("react", &m.id, r.emoji.api_form())), egui::PopupAnchor::Pointer)
-                    .show(|ui| ui.label(tip));
+                    .show(|ui| ui.label(RichText::new(tip).font(fm(14.0))));
             }
             if resp.clicked() {
                 acts.push(Action::React { channel_id: m.channel_id.clone(), message_id: m.id.clone(), emoji: r.emoji.api_form(), add: !r.me });
@@ -1208,33 +1576,59 @@ fn reactions(ui: &mut Ui, c: &Client, m: &Message, acts: &mut Vec<Action>) {
                 acts.push(Action::Copy(r.emoji.markdown(), "emoji markdown"));
             }
         }
-        // Add reaction
-        let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 26.0), Sense::click());
-        if resp.hovered() {
-            ui.painter().rect_filled(rect, 8.0, pal.sidebar);
-            icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(18.0)), Icon::AddReaction, pal.secondary);
+        // Add reaction: only there while the mouse is over the row.
+        let row = ui.min_rect().expand2(vec2(40.0, 4.0));
+        let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+        if ui.rect_contains_pointer(row.union(rect)) {
+            let col = if resp.hovered() { pal.header } else { pal.secondary };
+            icons::paint(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(18.0)), Icon::AddReaction, col);
         }
-        if resp.clicked() {
-            acts.push(Action::OpenEmojiPicker { target: PickerTarget::Reaction, message: Some((m.channel_id.clone(), m.id.clone())), anchor: rect.left_top() });
+        if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Add Reaction").clicked() {
+            acts.push(Action::OpenEmojiPicker { target: PickerTarget::Reaction, tab: PickerTab::Emoji, message: Some((m.channel_id.clone(), m.id.clone())), anchor: rect.left_top() });
         }
     });
+}
+
+/// "nova, milo, and 3 others reacted with :crab:"
+pub fn reacted_by(emoji: &str, names: &[String], total: usize) -> String {
+    let rest = total.saturating_sub(names.len());
+    let others = format!("{rest} other{}", if rest == 1 { "" } else { "s" });
+    let who = match (names, rest) {
+        ([], _) => format!("{total} {}", if total == 1 { "person" } else { "people" }),
+        ([a], 0) => a.clone(),
+        ([a], _) => format!("{a} and {others}"),
+        ([a, b], 0) => format!("{a} and {b}"),
+        (_, 0) => {
+            let (last, first) = names.split_last().unwrap();
+            format!("{}, and {last}", first.join(", "))
+        }
+        _ => format!("{}, and {others}", names.join(", ")),
+    };
+    format!("{who} reacted with {emoji}")
 }
 
 /// Floating hover toolbar at the top-right of a message.
 fn hover_bar(ui: &mut Ui, c: &Client, m: &Message, row: Rect, row_id: egui::Id, own: bool, acts: &mut Vec<Action>) {
     let pal = p();
     let show_all = c.on("ShowAllMessageButtons") || ui.input(|i| i.modifiers.shift);
+    let can_send = c.find_channel(&m.channel_id).is_none_or(|ch| c.can_send(ch));
+    // (icon, emoji, what it does); a bare "|" is the thin divider.
     let mut items: Vec<(Option<Icon>, Option<String>, &'static str)> = Vec::new();
     let qr = &c.settings.options.quick_reactions;
     let n_quick = if c.on("MoreQuickReactions") { qr.len().min(6) } else { 3 };
     for e in qr.iter().take(n_quick) {
         items.push((None, Some(e.clone()), "react"));
     }
+    if !items.is_empty() {
+        items.push((None, None, "|"));
+    }
     items.push((Some(Icon::AddReaction), None, "Add Reaction"));
-    if own {
+    if own && matches!(m.kind, 0 | 19) {
         items.push((Some(Icon::Pencil), None, "Edit"));
     }
-    items.push((Some(Icon::Reply), None, "Reply"));
+    if can_send {
+        items.push((Some(Icon::Reply), None, "Reply"));
+    }
     if c.on("QuickMention") && !own {
         items.push((Some(Icon::At), None, "Mention"));
     }
@@ -1255,11 +1649,11 @@ fn hover_bar(ui: &mut Ui, c: &Client, m: &Message, row: Rect, row_id: egui::Id, 
     }
     items.push((Some(Icon::Dots), None, "More"));
 
-    let bw = 32.0;
-    let w = items.len() as f32 * bw + 4.0;
-    let bar = Rect::from_min_size(pos2(row.right() - 14.0 - w, row.top() - 16.0), vec2(w, 36.0));
+    const B: f32 = 28.0;
+    let w = items.iter().map(|(_, _, tip)| if *tip == "|" { 9.0 } else { B }).sum::<f32>() + 6.0;
+    let bar = Rect::from_min_size(pos2(row.right() - 14.0 - w, row.top() - 16.0), vec2(w, B + 6.0));
     let bar = if bar.top() < ui.clip_rect().top() { bar.translate(vec2(0.0, ui.clip_rect().top() - bar.top())) } else { bar };
-    // One foreground area holds the whole bar, so its buttons draw above its background.
+    // One area holds the whole bar, so its buttons draw above its background.
     let clip = ui.clip_rect();
     let results: Vec<(egui::Response, Rect, Option<String>, &'static str)> = egui::Area::new(row_id.with("bar"))
         .order(egui::Order::Middle)
@@ -1267,24 +1661,32 @@ fn hover_bar(ui: &mut Ui, c: &Client, m: &Message, row: Rect, row_id: egui::Id, 
         .constrain(false)
         .show(ui.ctx(), |ui| {
             ui.set_clip_rect(clip.expand2(vec2(0.0, 20.0)));
-            ui.painter().rect_filled(bar.expand(1.0), 8.0, pal.divider);
-            ui.painter().rect_filled(bar, 8.0, pal.chat);
+            let over = ui.rect_contains_pointer(bar);
+            ui.painter().add(egui::epaint::Shadow { offset: [0, 1], blur: 4, spread: 0, color: Color32::from_black_alpha(40) }.as_shape(bar, 8.0));
+            ui.painter().rect(bar, 8.0, pal.floating, Stroke::new(1.0, tint(if over { 0.122 } else { 0.039 })), egui::StrokeKind::Inside);
             let mut out = Vec::new();
-            let mut x = bar.left() + 2.0;
+            let mut x = bar.left() + 3.0;
             for (icon, emoji, tip) in items {
-                let r = Rect::from_min_size(pos2(x, bar.top() + 2.0), vec2(bw, 32.0));
-                x += bw;
-                let resp = ui.interact(r, row_id.with(("barbtn", tip, emoji.clone())), Sense::click());
-                if resp.hovered() {
-                    ui.painter().rect_filled(r.shrink(1.0), 4.0, pal.hover);
+                if tip == "|" {
+                    ui.painter().line_segment([pos2(x + 4.5, bar.top() + 5.0), pos2(x + 4.5, bar.bottom() - 5.0)], Stroke::new(1.0, tint(0.122)));
+                    x += 9.0;
+                    continue;
                 }
+                let r = Rect::from_min_size(pos2(x, bar.top() + 3.0), Vec2::splat(B));
+                x += B;
+                let resp = ui.interact(r, row_id.with(("barbtn", tip, emoji.clone())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                let hov = resp.hovered();
+                if hov {
+                    ui.painter().rect_filled(r, 6.0, tint(0.122));
+                }
+                let size = if hov { 22.0 } else { 20.0 };
                 match (&icon, &emoji) {
                     (Some(ic), _) => {
-                        let col = if tip == "Delete Message" && resp.hovered() { pal.red } else if resp.hovered() { pal.header } else { pal.secondary };
-                        icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(20.0)), *ic, col);
+                        let col = if tip == "Delete Message" { pal.red } else if hov { pal.header } else { pal.secondary };
+                        icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(size)), *ic, col);
                     }
                     (None, Some(e)) => {
-                        egui::Image::new(twemoji_url(e)).paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(20.0)));
+                        egui::Image::new(twemoji_url(e)).paint_at(ui, Rect::from_center_size(r.center(), Vec2::splat(size)));
                     }
                     _ => {}
                 }
@@ -1295,7 +1697,7 @@ fn hover_bar(ui: &mut Ui, c: &Client, m: &Message, row: Rect, row_id: egui::Id, 
         })
         .inner;
     for (resp, r, emoji, tip) in results {
-        let resp = if tip == "react" { resp.on_hover_text(format!("React with {}", emoji.clone().unwrap_or_default())) } else { resp.on_hover_text(tip) };
+        let resp = if tip == "react" { resp.on_hover_text(format!("Click to react with {}", emoji.clone().unwrap_or_default())) } else { resp.on_hover_text(tip) };
         if tip == "More" {
             egui::Popup::menu(&resp).id(row_id.with("more-menu")).show(|ui| super::popups::message_menu(ui, c, m, acts));
             continue;
@@ -1305,7 +1707,7 @@ fn hover_bar(ui: &mut Ui, c: &Client, m: &Message, row: Rect, row_id: egui::Id, 
         }
         match tip {
             "react" => acts.push(Action::React { channel_id: m.channel_id.clone(), message_id: m.id.clone(), emoji: emoji.unwrap_or_default(), add: true }),
-            "Add Reaction" => acts.push(Action::OpenEmojiPicker { target: PickerTarget::Reaction, message: Some((m.channel_id.clone(), m.id.clone())), anchor: r.left_bottom() }),
+            "Add Reaction" => acts.push(Action::OpenEmojiPicker { target: PickerTarget::Reaction, tab: PickerTab::Emoji, message: Some((m.channel_id.clone(), m.id.clone())), anchor: r.left_bottom() }),
             "Edit" => acts.push(Action::StartEdit(m.clone())),
             "Reply" => acts.push(Action::Reply(m.clone())),
             "Mention" => acts.push(Action::Mention(m.author.id.clone())),
@@ -1327,14 +1729,43 @@ pub fn message_link(m: &Message) -> String {
 // Message box
 // ---------------------------------------------------------------------------
 
+/// Gap between the chat column's edges and the message box.
+const BOX_MARGIN: f32 = 8.0;
+/// Height of the message box with one line of text.
+const BOX_H: f32 = 56.0;
+
+/// The box you can't type in: no permission, or a locked thread.
+fn locked_box(ui: &mut Ui, ch: &Channel) {
+    let pal = p();
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), BOX_H), Sense::hover());
+    let r = r.shrink2(vec2(BOX_MARGIN, 0.0));
+    ui.painter().rect(r, 8.0, pal.input, Stroke::new(1.0, tint(0.039)), egui::StrokeKind::Inside);
+    let text = if ch.is_thread() && ch.locked() {
+        "This thread is locked. Only moderators can send messages here."
+    } else if ch.is_thread() && ch.archived() {
+        "This thread is archived."
+    } else {
+        "You do not have permission to send messages in this channel."
+    };
+    text_fit(ui.painter(), pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, text, f(16.0), pal.muted, r.width() - 32.0);
+    resp.on_hover_cursor(CursorIcon::NotAllowed);
+    ui.add_space(BOX_MARGIN);
+}
+
 pub fn composer(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action>) {
     let pal = p();
     let cid = ch.id.clone();
+    ui.spacing_mut().item_spacing.y = 0.0;
+    if !c.can_send(ch) {
+        return locked_box(ui, ch);
+    }
     let title = if ch.guild_id.is_some() { format!("#{}", ch.name) } else { format!("@{}", c.dm_title(ch)) };
     let mut draft = c.drafts.remove(&cid).unwrap_or_default();
     let id = ui.id().with(("composer", &cid));
     let focused = ui.memory(|m| m.has_focus(id));
     let editing_any = c.editing.is_some();
+    // With a thread open beside the chat there are two boxes; keys go to the one last used.
+    let active = c.composer_channel().as_deref() == Some(cid.as_str());
 
     // Suggestions (emoji, mentions, channels, slash commands) take the arrow keys,
     // Tab and Enter while they're showing.
@@ -1346,11 +1777,12 @@ pub fn composer(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action
     match &popup {
         Some(pop) if c.suggest_dismissed.as_deref() == Some(pop.key.as_str()) => popup = None,
         Some(_) => {}
-        None => c.suggest_dismissed = None,
+        None if focused => c.suggest_dismissed = None,
+        None => {}
     }
     let last_key = ui.data(|d| d.get_temp::<String>(id.with("suggest-key")));
     let key_now = popup.as_ref().map(|p| p.key.clone());
-    if last_key != key_now {
+    if focused && last_key != key_now {
         c.suggest_sel = 0;
         ui.data_mut(|d| d.insert_temp(id.with("suggest-key"), key_now.unwrap_or_default()));
     }
@@ -1389,73 +1821,79 @@ pub fn composer(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action
     }
     let enter = focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
 
-    // Detached history bar
-    if c.logs.get(&cid).is_some_and(|l| l.detached) {
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-        let r = r.shrink2(vec2(16.0, 0.0));
-        ui.painter().rect_filled(r, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, pal.accent.gamma_multiply(0.9));
-        ui.painter().text(r.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "You're viewing older messages", fm(14.0), Color32::WHITE);
-        ui.painter().text(r.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, "Jump To Present", fh(14.0), Color32::WHITE);
-        if resp.clicked() {
-            acts.push(Action::JumpToPresent);
-        }
-    }
-
-    let margin = 16.0;
     let full_w = ui.available_width();
+    let border = Stroke::new(1.0, tint(if focused { 0.122 } else { 0.039 }));
+    // Bars stacked on top of the box share its outline; the top one has the round corners.
+    let mut stacked = false;
+    let top_radius = |stacked: bool| if stacked { egui::CornerRadius::ZERO } else { egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 } };
 
     // Reply bar
     if let Some(r) = draft.reply.clone() {
-        let (rect, _) = ui.allocate_exact_size(vec2(full_w, 34.0), Sense::hover());
-        let rect = Rect::from_min_max(pos2(rect.left() + margin, rect.top()), pos2(rect.right() - margin, rect.bottom() + 8.0));
-        ui.painter().rect_filled(rect, egui::CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, pal.sidebar);
-        let cy = rect.top() + 17.0;
-        let pre = "Replying to ";
-        let pw = text_fit(ui.painter(), pos2(rect.left() + 16.0, cy), Align2::LEFT_CENTER, pre, f(14.0), pal.secondary, 200.0);
-        text_fit(ui.painter(), pos2(rect.left() + 16.0 + pw, cy), Align2::LEFT_CENTER, &r.author_name, fh(14.0), pal.text, 300.0);
-        // @ON toggle
-        let tr = Rect::from_center_size(pos2(rect.right() - 76.0, cy), vec2(56.0, 22.0));
-        let tresp = ui.interact(tr, id.with("ping"), Sense::click()).on_hover_text("Click to toggle mentioning the author");
-        let ping_col = if r.ping { pal.link } else { pal.muted };
-        icons::paint(ui.painter(), Rect::from_center_size(pos2(tr.left() + 10.0, cy), Vec2::splat(16.0)), Icon::At, ping_col);
-        ui.painter().text(pos2(tr.left() + 22.0, cy), Align2::LEFT_CENTER, if r.ping { "ON" } else { "OFF" }, fh(12.0), ping_col);
-        if tresp.clicked() {
-            if let Some(rr) = &mut draft.reply {
-                rr.ping = !rr.ping;
-            }
-        }
-        let cr = Rect::from_center_size(pos2(rect.right() - 22.0, cy), Vec2::splat(18.0));
-        let cresp = ui.interact(cr, id.with("cancel-reply"), Sense::click());
-        ui.painter().circle_filled(cr.center(), 9.0, if cresp.hovered() { pal.text } else { pal.secondary });
-        icons::paint(ui.painter(), cr.shrink(5.0), Icon::Close, pal.sidebar);
-        if cresp.clicked() || (focused && ui.input(|i| i.key_pressed(Key::Escape))) {
+        let (rect, _) = ui.allocate_exact_size(vec2(full_w, 40.0), Sense::hover());
+        let rect = Rect::from_min_max(pos2(rect.left() + BOX_MARGIN, rect.top()), pos2(rect.right() - BOX_MARGIN, rect.bottom() + 1.0));
+        ui.painter().rect(rect, top_radius(stacked), pal.floating, border, egui::StrokeKind::Inside);
+        stacked = true;
+        let cy = rect.top() + 20.0;
+        let pw = text_fit(ui.painter(), pos2(rect.left() + 16.0, cy), Align2::LEFT_CENTER, "Replying to ", f(14.0), pal.secondary, 200.0);
+        let name_col = ch.guild_id.as_deref().and_then(|g| c.guild(g)).and_then(|g| c.member_color(Some(g), &r.author_id, &super::popups::member_roles(c, g, &r.author_id))).unwrap_or(pal.header);
+        text_fit(ui.painter(), pos2(rect.left() + 16.0 + pw, cy), Align2::LEFT_CENTER, &r.author_name, fh(14.0), name_col, rect.width() - pw - 150.0);
+        // Close
+        let cr = Rect::from_center_size(pos2(rect.right() - 20.0, cy), Vec2::splat(32.0));
+        let cresp = ui.interact(cr, id.with("cancel-reply"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        ui.painter().circle_filled(cr.center(), 8.0, if cresp.hovered() { pal.header } else { pal.secondary });
+        icons::paint(ui.painter(), Rect::from_center_size(cr.center(), Vec2::splat(9.0)), Icon::Close, pal.floating);
+        if cresp.clicked() || (focused && popup.is_none() && ui.input(|i| i.key_pressed(Key::Escape))) {
             draft.reply = None;
             acts.push(Action::QuickReply(None));
+        }
+        // "@ ON": whether the reply pings them.
+        if r.author_id != c.me_id() {
+            ui.painter().line_segment([pos2(rect.right() - 36.5, cy - 10.0), pos2(rect.right() - 36.5, cy + 10.0)], Stroke::new(1.0, tint(0.122)));
+            let label = if r.ping { "ON" } else { "OFF" };
+            let lw = text_width(ui.ctx(), label, fh(14.0));
+            let tr = Rect::from_min_max(pos2(rect.right() - 37.0 - lw - 44.0, cy - 16.0), pos2(rect.right() - 37.0, cy + 16.0));
+            let tresp = ui.interact(tr, id.with("ping"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let col = if r.ping { pal.link } else { pal.muted };
+            icons::paint(ui.painter(), Rect::from_center_size(pos2(tr.left() + 20.0, cy), Vec2::splat(16.0)), Icon::At, col);
+            ui.painter().text(pos2(tr.left() + 32.0, cy), Align2::LEFT_CENTER, label, fh(14.0), col);
+            if tresp.on_hover_text("Click to toggle whether this reply mentions them").clicked() {
+                if let Some(rr) = &mut draft.reply {
+                    rr.ping = !rr.ping;
+                }
+            }
         }
     }
 
     // Attachment tray
     if !draft.files.is_empty() {
         let mut remove = None;
-        egui::Frame::new().fill(pal.input).inner_margin(egui::Margin::symmetric(16, 12)).outer_margin(egui::Margin::symmetric(16, 0)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (i, f_) in draft.files.iter().enumerate() {
-                    let (r, _) = ui.allocate_exact_size(vec2(180.0, 180.0), Sense::hover());
-                    ui.painter().rect_filled(r, 4.0, pal.sidebar);
-                    icons::paint(ui.painter(), Rect::from_center_size(r.center() - vec2(0.0, 16.0), Vec2::splat(56.0)), Icon::File, pal.accent);
-                    let name = if c.on("AnonymiseFileNames") { format!("{} (name hidden)", f_.name) } else { f_.name.clone() };
-                    text_fit(ui.painter(), pos2(r.left() + 8.0, r.bottom() - 30.0), Align2::LEFT_CENTER, &name, f(14.0), pal.text, 164.0);
-                    ui.painter().text(pos2(r.left() + 8.0, r.bottom() - 12.0), Align2::LEFT_CENTER, human_size(f_.bytes.len() as u64), f(12.0), pal.muted);
-                    let del = Rect::from_min_size(pos2(r.right() - 30.0, r.top() + 4.0), Vec2::splat(26.0));
-                    let dr = ui.interact(del, id.with(("rm", i)), Sense::click()).on_hover_text("Remove");
-                    ui.painter().rect_filled(del, 4.0, pal.chat);
-                    icons::paint(ui.painter(), del.shrink(5.0), Icon::Trash, if dr.hovered() { pal.red } else { pal.secondary });
-                    if dr.clicked() {
-                        remove = Some(i);
+        let top = ui.cursor().top();
+        let slot = ui.painter().add(Shape::Noop);
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 16)).outer_margin(egui::Margin::symmetric(BOX_MARGIN as i8, 0)).show(ui, |ui| {
+            ui.set_width(full_w - BOX_MARGIN * 2.0 - 32.0);
+            egui::ScrollArea::horizontal().id_salt(("files", &cid)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 24.0;
+                    for (i, f_) in draft.files.iter().enumerate() {
+                        let (r, _) = ui.allocate_exact_size(vec2(200.0, 200.0), Sense::hover());
+                        ui.painter().rect(r, 8.0, pal.chat, Stroke::new(1.0, tint(0.122)), egui::StrokeKind::Inside);
+                        icons::paint(ui.painter(), Rect::from_center_size(r.center() - vec2(0.0, 16.0), vec2(72.0, 96.0)), Icon::File, pal.accent);
+                        let name = if c.on("AnonymiseFileNames") { format!("{} (name hidden)", f_.name) } else { f_.name.clone() };
+                        text_fit(ui.painter(), pos2(r.left() + 8.0, r.bottom() - 20.0), Align2::LEFT_CENTER, &name, f(14.0), pal.text, 184.0);
+                        let del = Rect::from_min_size(pos2(r.right() - 28.0, r.top() - 8.0), vec2(36.0, 32.0));
+                        let dr = ui.interact(del, id.with(("rm", i)), Sense::click()).on_hover_text("Remove Attachment").on_hover_cursor(CursorIcon::PointingHand);
+                        ui.painter().rect(del, 8.0, pal.floating, Stroke::new(1.0, tint(0.122)), egui::StrokeKind::Inside);
+                        icons::paint(ui.painter(), Rect::from_center_size(del.center(), Vec2::splat(20.0)), Icon::Trash, if dr.hovered() { pal.header } else { pal.red });
+                        if dr.clicked() {
+                            remove = Some(i);
+                        }
                     }
-                }
+                });
             });
         });
+        let rect = Rect::from_min_max(pos2(ui.max_rect().left() + BOX_MARGIN, top), pos2(ui.max_rect().left() + full_w - BOX_MARGIN, ui.cursor().top() + 1.0));
+        ui.painter().set(slot, egui::epaint::RectShape::new(rect, top_radius(stacked), pal.input, border, egui::StrokeKind::Inside));
+        stacked = true;
         if let Some(i) = remove {
             draft.files.remove(i);
         }
@@ -1463,40 +1901,46 @@ pub fn composer(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action
 
     // Preview (PreviewMessage)
     if c.preview_open && c.on("PreviewMessage") && !draft.text.trim().is_empty() {
-        egui::Frame::new().fill(pal.message_hover).inner_margin(egui::Margin::symmetric(16, 8)).outer_margin(egui::Margin::symmetric(16, 0)).corner_radius(4).show(ui, |ui| {
+        egui::Frame::new().fill(pal.message_hover).inner_margin(egui::Margin::symmetric(16, 8)).outer_margin(egui::Margin::symmetric(BOX_MARGIN as i8, 0)).show(ui, |ui| {
+            ui.set_width(full_w - BOX_MARGIN * 2.0 - 32.0);
             ui.label(RichText::new("PREVIEW").font(fh(11.0)).color(pal.muted));
             let text = c.transform_outgoing(&draft.text);
             let cx = Cx { client: c, guild: ch.guild_id.as_deref().and_then(|g| c.guild(g)), key: "preview", size: 16.0, color: pal.text, allow_jumbo: true, inline_only: false };
             let blocks = markup::parse(&text, &cx);
             markup::show_blocks(ui, &blocks, full_w - 64.0, "preview", acts, c);
         });
-        ui.add_space(4.0);
+        stacked = true;
     }
 
-    // The input itself
-    let top_flat = draft.reply.is_some();
-    let radius = if top_flat { egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 } } else { egui::CornerRadius::same(8) };
+    // The box itself
+    let radius = if stacked { egui::CornerRadius { nw: 0, ne: 0, sw: 8, se: 8 } } else { egui::CornerRadius::same(8) };
     let mut changed = false;
     let mut input_rect = Rect::NOTHING;
+    let picker = c.emoji_picker.as_ref().filter(|p| p.target == PickerTarget::Composer).map(|p| p.tab);
     ui.horizontal(|ui| {
-        ui.add_space(margin);
-        let frame = egui::Frame::new().fill(pal.input).corner_radius(radius).inner_margin(egui::Margin { left: 0, right: 8, top: 0, bottom: 0 });
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(BOX_MARGIN);
+        let frame = egui::Frame::new().fill(pal.input).stroke(border).corner_radius(radius);
         let r = frame.show(ui, |ui| {
-            ui.set_width(full_w - margin * 2.0 - 8.0);
+            ui.set_width(full_w - BOX_MARGIN * 2.0 - 2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 // Upload button
-                let (pr, presp) = ui.allocate_exact_size(vec2(56.0, 44.0), Sense::click());
-                let pc = Rect::from_center_size(pr.center(), Vec2::splat(24.0));
-                ui.painter().circle_filled(pc.center(), 12.0, if presp.hovered() { pal.header } else { pal.secondary });
-                icons::paint(ui.painter(), pc.shrink(6.0), Icon::Plus, pal.input);
-                let presp = presp.on_hover_text("Upload a file");
+                let (pr, presp) = ui.allocate_exact_size(vec2(55.0, BOX_H - 2.0), Sense::click());
+                let presp = presp.on_hover_cursor(CursorIcon::PointingHand);
+                let pc = Rect::from_center_size(pos2(pr.left() + 27.0, pr.top() + 27.0), Vec2::splat(24.0));
+                icons::paint(ui.painter(), pc, Icon::PlusCircle, if presp.hovered() { pal.header } else { pal.secondary });
+                icons::paint(ui.painter(), pc.shrink(5.0), Icon::Plus, pal.input);
                 if presp.clicked() {
                     acts.push(Action::PickFiles);
                 }
-                presp.context_menu(|ui| {
+                egui::Popup::context_menu(&presp).show(|ui| {
                     if super::popups::menu_item(ui, "Upload a File", Some(Icon::Upload), false) {
                         acts.push(Action::PickFiles);
+                        ui.close();
+                    }
+                    if ch.guild_id.is_some() && matches!(ch.kind, CH_TEXT | CH_ANNOUNCEMENT) && super::popups::menu_item(ui, "Create Thread", Some(Icon::Thread), false) {
+                        acts.push(Action::Do(Do::NewThread { parent: ch.id.clone(), message: None }));
                         ui.close();
                     }
                 });
@@ -1505,48 +1949,93 @@ pub fn composer(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action
                 if c.on("SilentMessageToggle") {
                     right_buttons.push((if draft.silent { Icon::BellOff } else { Icon::Bell }, "Toggle silent message", draft.silent));
                 }
+                if c.on("Translate") {
+                    let tip = if c.more.translating.contains(cid.as_str()) {
+                        "Translating your message…"
+                    } else if c.settings.options.translate_auto {
+                        "Auto Translate is on. Click for translation settings"
+                    } else {
+                        "Translation settings"
+                    };
+                    right_buttons.push((Icon::Translate, tip, c.settings.options.translate_auto));
+                }
                 if c.on("SilentTyping") {
                     right_buttons.push((Icon::Keyboard, "Silent typing is on", true));
                 }
                 if c.on("PreviewMessage") {
                     right_buttons.push((Icon::Eye, "Preview message", c.preview_open));
                 }
-                right_buttons.push((Icon::Smiley, "Select emoji", false));
-                let rb_w = right_buttons.len() as f32 * 40.0;
-                let te_w = ui.available_width() - rb_w;
-                let hint = format!("Message {title}");
-                let resp = ui.add_sized(
-                    vec2(te_w, 44.0),
-                    egui::TextEdit::multiline(&mut draft.text)
-                        .id(id)
-                        .hint_text(RichText::new(hint).color(pal.muted).font(f(16.0)))
-                        .desired_rows(1)
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::symmetric(0, 11))
-                        .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
-                        .font(f(16.0)),
-                );
+                right_buttons.push((Icon::Gif, "Open GIF picker", picker == Some(PickerTab::Gifs)));
+                right_buttons.push((Icon::Sticker, "Open sticker picker", picker == Some(PickerTab::Stickers)));
+                right_buttons.push((Icon::Smiley, "Select emoji", picker == Some(PickerTab::Emoji)));
+                if c.settings.extra.send_button {
+                    right_buttons.push((Icon::ArrowRight, "Send Message", !draft.text.trim().is_empty() || !draft.files.is_empty()));
+                }
+                let rb_w = right_buttons.len() as f32 * 40.0 + 2.0;
+                let te_w = (ui.available_width() - rb_w).max(40.0);
+                // One line only: a long name is cut short rather than wrapped.
+                let mut hint = format!("Message {title}");
+                if text_width(ui.ctx(), &hint, f(16.0)) > te_w - 4.0 {
+                    while hint.chars().count() > 9 && text_width(ui.ctx(), &format!("{hint}…"), f(16.0)) > te_w - 4.0 {
+                        hint.pop();
+                    }
+                    hint.push('…');
+                }
+                let max_h = (ui.ctx().content_rect().height() * 0.5).max(BOX_H);
+                let resp = egui::ScrollArea::vertical()
+                    .id_salt(("box-scroll", &cid))
+                    .max_height(max_h)
+                    .min_scrolled_height(BOX_H - 2.0)
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            vec2(te_w, BOX_H - 2.0),
+                            egui::TextEdit::multiline(&mut draft.text)
+                                .id(id)
+                                .hint_text(RichText::new(hint).color(pal.muted).font(f(16.0)))
+                                .desired_rows(1)
+                                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 16)))
+                                .return_key(egui::KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
+                                .font(f(16.0)),
+                        )
+                    })
+                    .inner;
                 changed = resp.changed();
-                if !editing_any && !focused && c.popout.is_none() && c.modal.is_none() && c.emoji_picker.is_none() && c.settings_open.is_none() {
+                if resp.gained_focus() || resp.clicked() {
+                    acts.push(Action::Do(Do::Composer(cid.clone())));
+                }
+                let nothing_open = c.popout.is_none() && c.modal.is_none() && c.emoji_picker.is_none() && c.settings_open.is_none() && c.more.popover.is_none();
+                if active && !editing_any && !focused && nothing_open {
                     // Typing anywhere focuses the box, like Discord.
                     let typed = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))));
                     if (typed || ui.memory(|m| m.focused().is_none())) && !egui::Popup::is_any_open(ui.ctx()) {
                         resp.request_focus();
                     }
                 }
-                for (icon, tip, active) in right_buttons {
-                    let (br, bresp) = ui.allocate_exact_size(vec2(40.0, 44.0), Sense::click());
-                    let col = if active { pal.header } else if bresp.hovered() { pal.text } else { pal.secondary };
-                    icons::paint(ui.painter(), Rect::from_center_size(br.center(), Vec2::splat(24.0)), icon, col);
-                    let bresp = bresp.on_hover_text(tip);
-                    if bresp.clicked() {
+                for (icon, tip, on) in right_buttons {
+                    let (br, bresp) = ui.allocate_exact_size(vec2(40.0, BOX_H - 2.0), Sense::click());
+                    let bresp = bresp.on_hover_cursor(CursorIcon::PointingHand);
+                    let b = Rect::from_center_size(pos2(br.center().x, br.top() + 27.0), Vec2::splat(32.0));
+                    if on && !matches!(icon, Icon::Bell | Icon::BellOff | Icon::Keyboard | Icon::Eye) {
+                        ui.painter().rect_filled(b, 8.0, tint(0.2));
+                    }
+                    let col = if on || bresp.hovered() { pal.header } else { pal.secondary };
+                    icons::paint(ui.painter(), Rect::from_center_size(b.center(), Vec2::splat(if bresp.hovered() { 22.0 } else { 20.0 })), icon, col);
+                    if bresp.on_hover_text(tip).clicked() {
+                        let open = |tab: PickerTab| {
+                            if picker == Some(tab) { Action::CloseEmojiPicker } else { Action::OpenEmojiPicker { target: PickerTarget::Composer, tab, message: None, anchor: pos2(ui.max_rect().right(), br.top()) } }
+                        };
                         match icon {
                             Icon::Bell | Icon::BellOff => draft.silent = !draft.silent,
                             Icon::Eye => acts.push(Action::TogglePreview),
-                            Icon::Smiley => acts.push(Action::OpenEmojiPicker { target: PickerTarget::Composer, message: None, anchor: br.left_top() }),
+                            Icon::Translate => acts.push(Action::OpenModal(Modal::Translate(super::translate::TranslateSettings::of(&c.settings.options)))),
+                            Icon::Gif => acts.push(open(PickerTab::Gifs)),
+                            Icon::Sticker => acts.push(open(PickerTab::Stickers)),
+                            Icon::Smiley => acts.push(open(PickerTab::Emoji)),
+                            Icon::ArrowRight => drop(ui.data_mut(|d| d.insert_temp(egui::Id::new("send-click"), true))),
                             Icon::Keyboard => acts.push(Action::SetPlugin("SilentTyping".into(), false)),
                             _ => {}
                         }
+                        acts.push(Action::Do(Do::Composer(cid.clone())));
                     }
                 }
             });
@@ -1604,7 +2093,8 @@ pub fn composer(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action
         }
     }
 
-    let send_now = enter && (!draft.text.trim().is_empty() || !draft.files.is_empty());
+    let send_clicked = ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("send-click"))).unwrap_or(false);
+    let send_now = (enter || send_clicked) && (!draft.text.trim().is_empty() || !draft.files.is_empty());
     let typed = changed && !draft.text.is_empty();
     c.drafts.insert(cid.clone(), draft);
     if send_now {
@@ -1612,8 +2102,7 @@ pub fn composer(ui: &mut Ui, c: &mut Client, ch: &Channel, acts: &mut Vec<Action
     } else if typed {
         acts.push(Action::Typing(cid.clone()));
     }
-
-    typing_line(ui, c, &cid);
+    ui.add_space(BOX_MARGIN);
 }
 
 /// Put a suggestion into the message box and move the cursor after it.
@@ -1632,70 +2121,88 @@ fn apply_pick(ctx: &egui::Context, id: egui::Id, c: &mut Client, text: &mut Stri
     }
 }
 
-fn typing_line(ui: &mut Ui, c: &Client, cid: &str) {
+/// "nova is typing..." just above the message box, and the slowmode note.
+fn typing_line(ui: &mut Ui, c: &Client, ch: &Channel, rect: Rect) {
     let pal = p();
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    // A slash command or button press waiting on the bot.
-    if let Some(pend) = c.pending_cmds.values().find(|x| x.channel_id == cid) {
-        let t = ui.input(|i| i.time);
-        let dots = ".".repeat(1 + (t * 3.0) as usize % 3);
-        let label = pend.label.trim_end_matches('…');
-        ui.painter().text(pos2(rect.left() + 16.0, rect.center().y), Align2::LEFT_CENTER, format!("{label}{dots}"), fm(12.0), pal.secondary);
-        ui.ctx().request_repaint_after(Duration::from_millis(150));
+    let cid = ch.id.as_str();
+    let cy = rect.center().y;
+    let left = rect.left() + 24.0;
+    // Keep the text readable over whatever has scrolled under it.
+    let strip = |ui: &Ui| ui.painter().rect_filled(rect, 0.0, pal.chat);
+    let mut max_x = rect.right() - 8.0;
+    let slow = ch.slowmode > 0 && ch.guild_id.is_some() && c.perms(ch) & (MANAGE_MESSAGES | MANAGE_CHANNELS) == 0;
+    let me = c.me_id();
+    let list: Vec<&(String, String, std::time::Instant)> =
+        c.typing.get(cid).map(|l| l.iter().filter(|(id, _, _)| id != me && !c.is_blocked(id)).collect()).unwrap_or_default();
+    let pending = c.pending_cmds.values().find(|x| x.channel_id == cid);
+    if !slow && list.is_empty() && pending.is_none() {
         return;
     }
-    let me = c.me_id();
-    let list: Vec<&(String, String, std::time::Instant)> = c
-        .typing
-        .get(cid)
-        .map(|l| l.iter().filter(|(id, _, _)| id != me && !c.is_blocked(id)).collect())
-        .unwrap_or_default();
+    strip(ui);
+    if slow {
+        let w = text_width(ui.ctx(), "Slowmode is enabled", fm(12.0));
+        ui.painter().text(pos2(max_x - 22.0, cy), Align2::RIGHT_CENTER, "Slowmode is enabled", fm(12.0), pal.secondary);
+        icons::paint(ui.painter(), Rect::from_center_size(pos2(max_x - 8.0, cy), Vec2::splat(16.0)), Icon::Clock, pal.secondary);
+        let tip = format!("Members can send one message every {}.", super::threads::duration(ch.slowmode as u64));
+        ui.interact(Rect::from_min_max(pos2(max_x - w - 26.0, rect.top()), pos2(max_x, rect.bottom())), ui.id().with(("slow", cid)), Sense::hover()).on_hover_text(tip);
+        max_x -= w + 40.0;
+    }
+    let animate = !c.on("NoTypingAnimation");
+    let t = ui.input(|i| i.time);
+    let dots = |ui: &Ui| {
+        for i in 0..3 {
+            // Each dot brightens in turn, 0.15 s apart, over 1.2 s.
+            let phase = ((t - i as f64 * 0.15) / 1.2).rem_euclid(1.0) as f32;
+            let a = if animate { 0.32 + 0.68 * (phase * std::f32::consts::PI).sin().powi(2) } else { 1.0 };
+            ui.painter().circle_filled(pos2(left + 3.5 + i as f32 * 9.0, cy), 3.5, pal.text.gamma_multiply(a));
+        }
+        if animate {
+            ui.ctx().request_repaint_after(Duration::from_millis(60));
+        }
+    };
+    let mut x = left + 49.0;
+    // A slash command or button press waiting on the bot.
+    if let Some(pend) = pending {
+        dots(ui);
+        text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, pend.label.trim_end_matches('…'), fm(12.0), pal.secondary, max_x - x);
+        return;
+    }
     if list.is_empty() {
         return;
     }
-    let cy = rect.center().y;
-    let mut x = rect.left() + 16.0;
-    // Dots
-    let t = ui.input(|i| i.time);
-    let animate = !c.on("NoTypingAnimation");
-    for i in 0..3 {
-        let phase = if animate { ((t * 4.0 - i as f64 * 0.6).sin() * 0.5 + 0.5) as f32 } else { 1.0 };
-        let col = pal.header.gamma_multiply(0.4 + 0.6 * phase);
-        ui.painter().circle_filled(pos2(x + 4.0 + i as f32 * 7.0, cy), 2.6, col);
-    }
-    if animate {
-        ui.ctx().request_repaint_after(Duration::from_millis(80));
-    }
-    x += 28.0;
-    let tweaks = c.on("TypingTweaks");
-    let guild = c.current_guild();
-    let names: Vec<(String, String, Color32)> = list
-        .iter()
-        .map(|(id, name, _)| {
-            let col = if tweaks { guild.and_then(|_| None).unwrap_or(pal.header) } else { pal.header };
-            (id.clone(), name.clone(), col)
-        })
-        .collect();
-    if names.len() > 3 {
-        ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, "Several people are typing…", fm(12.0), pal.text);
+    dots(ui);
+    if list.len() > 3 {
+        ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, "Several people are typing...", fm(12.0), pal.secondary);
         return;
     }
-    for (i, (id, name, col)) in names.iter().enumerate() {
+    let tweaks = c.on("TypingTweaks");
+    let guild = ch.guild_id.as_deref().and_then(|g| c.guild(g));
+    let n = list.len();
+    for (i, (id, name, _)) in list.iter().enumerate() {
+        let mut col = pal.text;
         if tweaks {
+            if let Some(g) = guild {
+                col = c.member_color(Some(g), id, &super::popups::member_roles(c, g, id)).unwrap_or(col);
+            }
             if let Some(u) = c.users.get(id) {
                 let r = Rect::from_center_size(pos2(x + 7.0, cy), Vec2::splat(14.0));
                 paint_image(ui, r, 7.0, Some(&u.avatar_url_sized(32, false)), name, pal.selected);
                 x += 18.0;
             }
         }
-        x += text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, name, fh(12.0), *col, 200.0);
-        let sep = if i + 2 == names.len() { " and " } else if i + 1 < names.len() { ", " } else { "" };
+        x += text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, name, fh(12.0), col, (max_x - x - 60.0).clamp(20.0, 200.0));
+        let sep = match (n, i + 1) {
+            (_, k) if k == n => "",
+            (2, _) => " and ",
+            (_, k) if k + 1 == n => ", and ",
+            _ => ", ",
+        };
         if !sep.is_empty() {
-            x += text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, sep, f(12.0), pal.text, 60.0);
+            x += text_fit(ui.painter(), pos2(x, cy), Align2::LEFT_CENTER, sep, fm(12.0), pal.secondary, 60.0);
         }
     }
-    let verb = if names.len() == 1 { " is typing…" } else { " are typing…" };
-    ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, verb, f(12.0), pal.text);
+    let verb = if n == 1 { " is typing..." } else { " are typing..." };
+    ui.painter().text(pos2(x, cy), Align2::LEFT_CENTER, verb, fm(12.0), pal.secondary);
 }
 
 /// Files dropped onto the window.

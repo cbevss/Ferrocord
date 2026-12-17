@@ -24,16 +24,24 @@ tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-native-roots"]
 emojis = "0.9.1"
 songbird = { version = "0.6.1", default-features = false, features = ["driver", "gateway", "receive", "rustls", "tungstenite"] }
 cpal = "0.18.2"
-symphonia = { version = "0.5", default-features = false, features = ["pcm"] }
+symphonia = { version = "0.5", default-features = false, features = ["pcm", "wav", "mp3", "ogg", "vorbis"] }
 async-trait = "0.1"
 openh264 = "0.9.10"
 sha2 = "0.10"
+# Animated (Lottie) stickers: velato reads the file and works out each frame, tiny-skia draws it.
+velato = { version = "0.13", default-features = false }
+kurbo = "0.13"
+nnnoiseless = { version = "0.5", default-features = false }
+peniko = "0.6"
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 # Both ring (via songbird) and aws-lc-rs (via reqwest) end up compiled in, so the
 # TLS provider has to be chosen explicitly at startup (see main.rs).
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WindowsWebServices", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_Shell"] }
+# Camera capture (Media Foundation). Its own JPEG decoder is left out; `image` does that.
+nokhwa = { version = "0.10", default-features = false, features = ["input-msmf"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WindowsWebServices", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Diagnostics_ToolHelp"] }
 
 [profile.release]
 opt-level = 3

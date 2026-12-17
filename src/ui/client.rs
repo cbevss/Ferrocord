@@ -18,6 +18,8 @@ pub struct ChannelLog {
     pub detached: bool,
     pub scroll_to_bottom: bool,
     pub scroll_to_top: bool,
+    /// Bring this message to the middle of the view.
+    pub scroll_to: Option<String>,
     /// Older messages were just prepended; keep the view where it was.
     pub fix_offset: bool,
     pub content_h: f32,
@@ -49,6 +51,27 @@ pub enum Modal {
     Nickname { user_id: String, text: String },
     ConfirmDelete { channel_id: String, message_id: String, preview: String },
     BotForm(super::interact::BotForm),
+    Invite(Box<super::servers::InviteWindow>),
+    /// Create or join a server.
+    AddServer(super::servers::AddServer),
+    /// Someone's invite link: join that server?
+    AcceptInvite(String),
+    CreateChannel(super::servers::CreateChannel),
+    /// A yes/no question; yes does it.
+    Confirm(super::servers::Confirm),
+    /// Change a thread or post's name, tags and slowmode.
+    EditThread(super::servers::EditThread),
+    EditChannel(super::manage::EditChannel),
+    ServerSettings(Box<super::manage::ServerSettings>),
+    /// A server's scheduled events.
+    Events(String),
+    EditRole(super::manage2::RoleEdit),
+    Prompt(super::manage2::Prompt),
+    NewEvent(super::manage2::NewEvent),
+    MemberRoles(super::manage3::MemberRoles),
+    Translate(super::translate::TranslateSettings),
+    Soundboard(super::vc_more::Soundboard),
+    ChannelPerms(super::manage3::ChannelPerms),
 }
 
 pub struct Popout {
@@ -69,6 +92,17 @@ pub enum SettingsPage {
     Voice,
     Plugins,
     About,
+    Profiles,
+    AuthorizedApps,
+    Connections,
+    Nitro,
+    Accessibility,
+    Keybinds,
+    StreamerMode,
+    Advanced,
+    Privacy,
+    ActivityPrivacy,
+    Games,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,8 +133,16 @@ pub enum PickerTarget {
     Reaction,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PickerTab {
+    Gifs,
+    Stickers,
+    Emoji,
+}
+
 pub struct EmojiPicker {
     pub target: PickerTarget,
+    pub tab: PickerTab,
     pub message: Option<(String, String)>,
     pub anchor: Pos2,
     pub search: String,
@@ -138,10 +180,10 @@ pub enum Action {
     SetStatus(String),
     SignOut,
     InsertText(String),
-    JumpToPresent,
-    JumpToStart,
-    LoadOlder,
-    LoadNewer,
+    JumpToPresent(String),
+    JumpToStart(String),
+    LoadOlder(String),
+    LoadNewer(String),
     Translate(Message),
     ViewRaw(Message),
     ToggleHideMedia(String),
@@ -151,7 +193,7 @@ pub enum Action {
     AddFiles(Vec<Upload>),
     PickFiles,
     FriendsTab(FriendsTab),
-    OpenEmojiPicker { target: PickerTarget, message: Option<(String, String)>, anchor: Pos2 },
+    OpenEmojiPicker { target: PickerTarget, tab: PickerTab, message: Option<(String, String)>, anchor: Pos2 },
     CloseEmojiPicker,
     CopyFileText(String),
     Download { url: String, filename: String },
@@ -176,6 +218,14 @@ pub enum Action {
     ToggleDeaf,
     ToggleStream,
     SetUserVolume(String, f32),
+    SidebarWidth(f32),
+    /// Back / forward through the places you've been.
+    GoBack,
+    GoForward,
+    /// Open the invite window for a server (and maybe one channel).
+    OpenInvite(String, Option<String>),
+    /// Threads, forums, pins, search, pickers, server tools.
+    Do(super::net::Do),
 }
 
 pub struct Client {
@@ -198,6 +248,12 @@ pub struct Client {
     pub selected_guild: Option<String>,
     pub selected_channel: Option<String>,
     pub last_channel: HashMap<String, String>,
+    pub history: super::history::History,
+    pub more: super::state::More,
+    /// The thread panel left open in each channel.
+    pub sides: HashMap<String, super::state::Side>,
+    /// The channel `arrive` last saw on screen.
+    pub at: Option<String>,
     pub logs: HashMap<String, ChannelLog>,
     pub drafts: HashMap<String, Draft>,
     pub editing: Option<(String, String)>,
@@ -291,6 +347,10 @@ impl Client {
             selected_guild: None,
             selected_channel: None,
             last_channel: HashMap::new(),
+            history: Default::default(),
+            more: Default::default(),
+            sides: HashMap::new(),
+            at: None,
             logs: HashMap::new(),
             drafts: HashMap::new(),
             editing: None,
@@ -386,14 +446,14 @@ impl Client {
         self.dms
             .iter()
             .find(|c| c.id == id)
-            .or_else(|| self.guilds.iter().flat_map(|g| g.channels.iter()).find(|c| c.id == id))
+            .or_else(|| self.guilds.iter().flat_map(|g| g.channels.iter().chain(&g.threads)).find(|c| c.id == id))
     }
 
-    fn find_channel_mut(&mut self, id: &str) -> Option<&mut Channel> {
+    pub fn find_channel_mut(&mut self, id: &str) -> Option<&mut Channel> {
         if let Some(i) = self.dms.iter().position(|c| c.id == id) {
             return self.dms.get_mut(i);
         }
-        self.guilds.iter_mut().flat_map(|g| g.channels.iter_mut()).find(|c| c.id == id)
+        self.guilds.iter_mut().flat_map(|g| g.channels.iter_mut().chain(&mut g.threads)).find(|c| c.id == id)
     }
 
     pub fn guild(&self, id: &str) -> Option<&Guild> {
@@ -452,6 +512,11 @@ impl Client {
             if !self.channel_muted(&ch.id) {
                 unread |= self.is_unread(ch);
             }
+        }
+        for t in g.threads.iter().filter(|t| t.joined && !t.archived()) {
+            mentions += self.mentions(&t.id);
+            let quiet = self.channel_muted(t.parent_id.as_deref().unwrap_or("")) || self.notify_level(t) == 2;
+            unread |= !quiet && self.is_unread(t);
         }
         (unread, mentions)
     }
@@ -555,6 +620,7 @@ impl Client {
     }
 
     pub fn apply_event(&mut self, ev: Event, ctx: &egui::Context) {
+        let Some(ev) = super::state::apply_event(self, ev) else { return };
         match ev {
             Event::Status(s) => self.status = s,
             Event::Fatal(s) => self.fatal = Some(s),
@@ -578,7 +644,13 @@ impl Client {
                 if let Some(existing) = self.guilds.iter_mut().find(|x| x.id == g.id) {
                     let roles = existing.my_roles.clone();
                     let channels = std::mem::take(&mut existing.channels);
+                    let threads = std::mem::take(&mut existing.threads);
                     *existing = g;
+                    for t in threads {
+                        if !existing.threads.iter().any(|x| x.id == t.id) {
+                            existing.threads.push(t);
+                        }
+                    }
                     if existing.my_roles.is_none() {
                         existing.my_roles = roles;
                     }
@@ -587,6 +659,13 @@ impl Client {
                     }
                 } else {
                     self.guilds.push(g);
+                }
+            }
+            Event::Call { channel_id, ringing, ended } => {
+                if ended {
+                    self.more.calls.remove(&channel_id);
+                } else {
+                    self.more.calls.insert(channel_id, ringing);
                 }
             }
             Event::GuildRemove { id, .. } => {
@@ -633,6 +712,7 @@ impl Client {
                 self.dms.retain(|c| c.id != ch.id);
                 for g in &mut self.guilds {
                     g.channels.retain(|c| c.id != ch.id);
+                    g.threads.retain(|t| t.parent_id.as_deref() != Some(&ch.id));
                 }
                 if self.selected_channel.as_deref() == Some(&ch.id) {
                     self.selected_channel = None;
@@ -695,6 +775,7 @@ impl Client {
                         if let Some(mut full) = Message::from_json(&v) {
                             // Partial updates (embeds arriving) don't carry the author.
                             full.reply_to = full.reply_to.or(existing.reply_to.take());
+                            full.thread = full.thread.or(existing.thread.take());
                             *existing = full;
                         } else {
                             if let Some(content) = str_of(&v, "content") {
@@ -711,6 +792,9 @@ impl Client {
                             }
                             if let Some(flags) = v["flags"].as_u64() {
                                 existing.flags = flags;
+                            }
+                            if let Some(pinned) = v["pinned"].as_bool() {
+                                existing.pinned = pinned;
                             }
                             if let Some(a) = v["components"].as_array() {
                                 existing.components = a.iter().filter_map(Component::from_json).collect();
@@ -868,6 +952,21 @@ impl Client {
             Event::Raw { message_id, json } => {
                 self.modal = Some(Modal::Text { title: format!("Raw message {message_id}"), body: json, mono: true });
             }
+            Event::TranslatedDraft { channel_id, original, result } => {
+                self.more.translating.remove(&channel_id);
+                let unchanged = self.drafts.get(&channel_id).is_some_and(|d| d.text == original);
+                match result {
+                    Ok(text) if unchanged => {
+                        if let Some(d) = self.drafts.get_mut(&channel_id) {
+                            d.text = text;
+                        }
+                        self.more.translated.insert(channel_id.clone());
+                        self.send_draft(&channel_id);
+                    }
+                    Ok(_) => self.toast("You changed the message while it was being translated, so it wasn't sent.", true),
+                    Err(e) => self.toast(format!("Couldn't translate, so the message wasn't sent: {e}"), true),
+                }
+            }
             Event::Translated { message_id, text, from } => {
                 self.translations.insert(message_id, (text, from));
             }
@@ -909,6 +1008,19 @@ impl Client {
             }
             Event::InteractionFailed { nonce, reason } => self.interaction_failed(&nonce, reason),
             Event::InteractionModal(v) => self.open_bot_form(&v),
+            // Already handled by `state::apply_event`.
+            Event::ThreadUpsert { .. }
+            | Event::ThreadDelete { .. }
+            | Event::ThreadSync { .. }
+            | Event::ThreadMember { .. }
+            | Event::ThreadMemberCount { .. }
+            | Event::PinsChanged { .. }
+            | Event::Acked { .. }
+            | Event::GuildExpressions { .. }
+            | Event::RoleUpsert { .. }
+            | Event::RoleDelete { .. }
+            | Event::ChannelNotify { .. }
+            | Event::Rest { .. } => {}
             Event::VoiceState(vs) => self.on_voice_state(vs),
             Event::Voice(e) => self.on_voice_event(e),
             Event::Autocomplete { nonce, choices } => {
@@ -955,7 +1067,7 @@ impl Client {
                 if let Some(c) = self.settings.last_channel.clone() {
                     let g = self.settings.last_guild.clone();
                     let exists = match &g {
-                        Some(g) => self.guild(g).is_some_and(|gg| gg.channels.iter().any(|x| x.id == c)),
+                        Some(g) => self.guild(g).is_some_and(|gg| gg.channels.iter().chain(&gg.threads).any(|x| x.id == c)),
                         None => self.dms.iter().any(|d| d.id == c),
                     };
                     if exists {
@@ -998,7 +1110,13 @@ impl Client {
         }
 
         match self.find_channel_mut(&cid) {
-            Some(ch) => ch.last_message_id = Some(m.id.clone()),
+            Some(ch) => {
+                ch.last_message_id = Some(m.id.clone());
+                if ch.is_thread() {
+                    ch.message_count += 1;
+                    ch.joined |= from_me; // writing in a thread joins it
+                }
+            }
             None => {
                 if m.guild_id.is_none() {
                     self.dms.insert(
@@ -1020,7 +1138,7 @@ impl Client {
             self.dms.insert(0, ch);
         }
 
-        let viewing = self.selected_channel.as_deref() == Some(cid.as_str()) && self.window_focused;
+        let viewing = self.on_screen(&cid) && self.window_focused;
         let rs = self.read.entry(cid.clone()).or_default();
         if from_me {
             rs.last_read = snowflake(&m.id);
@@ -1033,13 +1151,20 @@ impl Client {
         if !from_me && !viewing && self.settings.notifications && m.flags & FLAG_SILENT == 0 && !self.is_blocked(&m.author.id) {
             let guild_muted = m.guild_id.as_deref().is_some_and(|g| self.guild_muted(g));
             let ch_muted = self.channel_muted(&cid);
-            let wanted = if is_dm { self.settings.notify_all_dms && !ch_muted } else { mentions_me && !guild_muted && !ch_muted };
+            let level = match self.find_channel(&cid) {
+                // A thread you aren't in only tells you about mentions.
+                Some(t) if t.is_thread() && !t.joined => 1,
+                Some(ch) => self.notify_level(ch),
+                None => 1,
+            };
+            let asked = level == 0 || (level == 1 && mentions_me);
+            let wanted = if is_dm { self.settings.notify_all_dms && !ch_muted } else { asked && !guild_muted && !ch_muted };
             let one_ping = is_dm && self.on("OnePingPerDM") && self.notified_dms.contains(&cid);
             if wanted && !one_ping {
                 let who = self.display_name(&m.author, m.nick.as_deref());
                 let title = match m.guild_id.as_deref().and_then(|g| self.guild(g)) {
                     Some(g) => {
-                        let chn = g.channels.iter().find(|c| c.id == cid).map(|c| c.name.clone()).unwrap_or_default();
+                        let chn = g.channels.iter().chain(&g.threads).find(|c| c.id == cid).map(|c| c.name.clone()).unwrap_or_default();
                         format!("{who} (#{chn}, {})", g.name)
                     }
                     None => who,
@@ -1066,7 +1191,8 @@ impl Client {
     }
 
     pub fn notify(&self, title: &str, body: &str) {
-        if self.demo || !self.settings.notifications {
+        let x = &self.settings.extra;
+        if self.demo || !self.settings.notifications || (x.streamer_mode && x.streamer_no_notifications) {
             return;
         }
         let (t, b) = (title.to_owned(), super::widgets::truncate(body, 200));
@@ -1081,7 +1207,8 @@ impl Client {
             let a = &self.settings.options.custom_activity;
             Some((a.kind, a.name.clone(), a.details.clone(), a.state.clone()))
         } else {
-            None
+            // A registered game that is running shows as "Playing ...".
+            self.more.playing.clone().map(|name| (0, name, String::new(), String::new()))
         };
         self.send(Command::Presence { status, afk: self.idle, activity });
     }
@@ -1100,6 +1227,22 @@ impl Client {
         }
         if !self.toasts.is_empty() || !self.pending_cmds.is_empty() || self.typing.values().any(|l| !l.is_empty()) {
             ctx.request_repaint_after(Duration::from_millis(500));
+        }
+
+        // Registered games: look at what's running every 15 seconds.
+        let x = &self.settings.extra;
+        if !self.demo && self.ready && x.share_games && !x.games.is_empty() {
+            if self.more.games_checked.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(15)) {
+                self.more.games_checked = Some(now);
+                let found = crate::games::detect(&x.games, &crate::games::running()).map(|g| g.name.clone());
+                if found != self.more.playing {
+                    self.more.playing = found;
+                    self.send_presence();
+                }
+            }
+            ctx.request_repaint_after(Duration::from_secs(15));
+        } else if self.more.playing.take().is_some() {
+            self.send_presence();
         }
 
         // Idle detection (CustomIdle changes the delay).
@@ -1142,6 +1285,33 @@ impl Client {
         self.quick_reply = None;
         self.editing = None;
         self.remember_location();
+        self.arrive();
+    }
+
+    /// Catch up with a change of channel, however it happened: where unread starts,
+    /// and the thread panel that was open here.
+    pub fn arrive(&mut self) {
+        if self.at == self.selected_channel {
+            return;
+        }
+        if let Some(old) = std::mem::replace(&mut self.at, self.selected_channel.clone()) {
+            match self.more.side.take() {
+                Some(side) => drop(self.sides.insert(old, side)),
+                None => drop(self.sides.remove(&old)),
+            }
+        }
+        self.more.side = None;
+        self.more.composer = None;
+        self.more.popover = None;
+        self.emoji_picker = None;
+        if let Some(id) = self.selected_channel.clone() {
+            self.mark_opened(&id);
+            let side = self.sides.get(&id).cloned();
+            self.more.side = side.filter(|s| match s {
+                super::state::Side::Thread(t) => self.find_channel(t).is_some(),
+                _ => true,
+            });
+        }
     }
 
     pub fn select_guild(&mut self, id: Option<String>) {
@@ -1170,7 +1340,13 @@ impl Client {
     }
 
     pub fn add_files(&mut self, files: Vec<Upload>) {
-        let Some(cid) = self.selected_channel.clone() else { return };
+        // A forum post being written takes the files.
+        if let Some(form) = self.open_post() {
+            form.files.extend(files);
+            form.files.truncate(10);
+            return;
+        }
+        let Some(cid) = self.composer_channel() else { return };
         let draft = self.drafts.entry(cid).or_default();
         for f in files {
             if draft.files.len() < 10 {
@@ -1222,7 +1398,7 @@ impl Client {
             let (lead, sigil, name) = (&caps[1], &caps[2], &caps[3]);
             let whole = caps[0].to_owned();
             if sigil == "#" {
-                return match guild.and_then(|g| g.channels.iter().find(|c| c.kind != CH_CATEGORY && c.name == name)) {
+                return match guild.and_then(|g| g.channels.iter().chain(&g.threads).find(|c| c.kind != CH_CATEGORY && c.name == name)) {
                     Some(c) => format!("{lead}<#{}>", c.id),
                     None => whole,
                 };
@@ -1292,6 +1468,17 @@ impl Client {
                     return;
                 }
                 None => {}
+            }
+        }
+        // Translate plugin: put the text through the translator first, then come back here.
+        if self.on("Translate") && self.settings.options.translate_auto && !self.demo {
+            let text = self.drafts.get(channel_id).map(|d| d.text.clone()).unwrap_or_default();
+            if !text.trim().is_empty() && !self.more.translated.remove(channel_id) {
+                if self.more.translating.insert(channel_id.to_owned()) {
+                    let o = &self.settings.options;
+                    self.send(Command::TranslateDraft { channel_id: channel_id.to_owned(), text, source: o.translate_sent_source.clone(), target: o.translate_sent_target.clone() });
+                }
+                return;
             }
         }
         let Some(draft) = self.drafts.get_mut(channel_id) else { return };
@@ -1433,7 +1620,7 @@ impl Client {
             Action::MarkGuildRead(gid) => {
                 let mut acks = Vec::new();
                 if let Some(g) = self.guild(&gid) {
-                    for ch in g.channels.iter().filter(|c| c.is_text_like()) {
+                    for ch in g.channels.iter().chain(&g.threads).filter(|c| c.is_text_like()) {
                         if self.is_unread(ch) || self.mentions(&ch.id) > 0 {
                             acks.push((ch.id.clone(), ch.last_message().to_string()));
                         }
@@ -1449,7 +1636,7 @@ impl Client {
             }
             Action::MarkAllRead => {
                 let mut acks = Vec::new();
-                for ch in self.guilds.iter().flat_map(|g| g.channels.iter()).chain(self.dms.iter()) {
+                for ch in self.guilds.iter().flat_map(|g| g.channels.iter().chain(&g.threads)).chain(self.dms.iter()) {
                     if ch.is_text_like() && (self.is_unread(ch) || self.mentions(&ch.id) > 0) {
                         acks.push((ch.id.clone(), ch.last_message().to_string()));
                     }
@@ -1491,7 +1678,9 @@ impl Client {
             Action::InsertText(t) => {
                 if let Some((_, text)) = &mut self.editing {
                     text.push_str(&t);
-                } else if let Some(cid) = self.selected_channel.clone() {
+                } else if let Some(form) = self.open_post() {
+                    form.text.push_str(&t);
+                } else if let Some(cid) = self.composer_channel() {
                     let d = self.drafts.entry(cid).or_default();
                     if !d.text.is_empty() && !d.text.ends_with(' ') {
                         d.text.push(' ');
@@ -1502,45 +1691,40 @@ impl Client {
             Action::Mention(user_id) => {
                 self.apply_action(Action::InsertText(format!("<@{user_id}> ")), ctx);
             }
-            Action::JumpToPresent => {
-                if let Some(cid) = &self.selected_channel {
-                    if let Some(log) = self.logs.get_mut(cid) {
+            Action::JumpToPresent(cid) => {
+                if let Some(log) = self.logs.get_mut(&cid) {
+                    if log.detached {
                         log.loaded = false;
                         log.detached = false;
                     }
+                    log.scroll_to_bottom = true;
                 }
             }
-            Action::JumpToStart => {
-                if let Some(cid) = self.selected_channel.clone() {
-                    let log = self.logs.entry(cid.clone()).or_default();
+            Action::JumpToStart(cid) => {
+                let log = self.logs.entry(cid.clone()).or_default();
+                log.loading = true;
+                self.send(Command::LoadMessages { channel_id: cid, before: None, after: Some("0".into()) });
+            }
+            Action::LoadOlder(cid) => {
+                let log = self.logs.entry(cid.clone()).or_default();
+                if !log.loading && !log.reached_start {
                     log.loading = true;
-                    self.send(Command::LoadMessages { channel_id: cid, before: None, after: Some("0".into()) });
+                    let before = log.messages.first().map(|m| m.id.clone());
+                    self.send(Command::LoadMessages { channel_id: cid, before, after: None });
                 }
             }
-            Action::LoadOlder => {
-                if let Some(cid) = self.selected_channel.clone() {
-                    let log = self.logs.entry(cid.clone()).or_default();
-                    if !log.loading && !log.reached_start {
-                        log.loading = true;
-                        let before = log.messages.first().map(|m| m.id.clone());
-                        self.send(Command::LoadMessages { channel_id: cid, before, after: None });
-                    }
-                }
-            }
-            Action::LoadNewer => {
-                if let Some(cid) = self.selected_channel.clone() {
-                    let log = self.logs.entry(cid.clone()).or_default();
-                    if !log.loading && log.detached {
-                        log.loading = true;
-                        let after = log.messages.last().map(|m| m.id.clone());
-                        self.send(Command::LoadMessages { channel_id: cid, before: None, after });
-                    }
+            Action::LoadNewer(cid) => {
+                let log = self.logs.entry(cid.clone()).or_default();
+                if !log.loading && log.detached {
+                    log.loading = true;
+                    let after = log.messages.last().map(|m| m.id.clone());
+                    self.send(Command::LoadMessages { channel_id: cid, before: None, after });
                 }
             }
             Action::Translate(m) => {
                 if self.translations.remove(&m.id).is_none() {
-                    let target = self.settings.options.translate_target.clone();
-                    self.send(Command::Translate { message_id: m.id, text: m.content, target });
+                    let (source, target) = (self.settings.options.translate_source.clone(), self.settings.options.translate_target.clone());
+                    self.send(Command::Translate { message_id: m.id, text: m.content, source, target });
                 }
             }
             Action::ViewRaw(m) => {
@@ -1597,9 +1781,12 @@ impl Client {
                 self.selected_channel = None;
                 self.friends_tab = t;
             }
-            Action::OpenEmojiPicker { target, message, anchor } => {
-                self.emoji_picker = Some(EmojiPicker { target, message, anchor, search: String::new() });
+            Action::OpenEmojiPicker { target, tab, message, anchor } => {
+                // The same button again closes it.
+                let again = self.emoji_picker.as_ref().is_some_and(|p| p.tab == tab && p.target == target && target == PickerTarget::Composer);
+                self.emoji_picker = (!again).then(|| EmojiPicker { target, tab, message, anchor, search: String::new() });
             }
+            Action::Do(what) => self.run(what),
             Action::CloseEmojiPicker => self.emoji_picker = None,
             Action::CopyFileText(url) => match self.file_texts.get(&url) {
                 Some(t) => {
@@ -1656,6 +1843,20 @@ impl Client {
                     self.send(Command::VoicePrefs(self.settings.voice.clone()));
                 }
             }
+            Action::SidebarWidth(w) => {
+                self.settings.sidebar_width = w;
+                self.settings_dirty = true;
+            }
+            Action::GoBack | Action::GoForward => {
+                let to = if matches!(a, Action::GoBack) { self.history.back() } else { self.history.forward() };
+                if let Some(place) = to {
+                    self.settings_open = None;
+                    self.selected_guild = place.guild;
+                    self.selected_channel = place.channel;
+                    self.editing = None;
+                }
+            }
+            Action::OpenInvite(guild_id, channel_id) => self.open_invite(guild_id, channel_id),
             Action::Typing(cid) => self.typing_tick(&cid),
             Action::QuickReply(i) => self.quick_reply = i,
             Action::TogglePreview => self.preview_open = !self.preview_open,
@@ -1667,7 +1868,16 @@ impl Client {
         }
     }
 
-    fn mark_read(&mut self, acks: Vec<(String, String)>) {
+    /// The new forum post being written, when that's what is on screen.
+    fn open_post(&mut self) -> Option<&mut super::state::ForumUi> {
+        if self.more.side.is_some() {
+            return None;
+        }
+        let id = self.selected_channel.as_ref()?;
+        self.more.forums.get_mut(id).filter(|f| f.composing)
+    }
+
+    pub fn mark_read(&mut self, acks: Vec<(String, String)>) {
         for (c, m) in &acks {
             let rs = self.read.entry(c.clone()).or_default();
             rs.last_read = snowflake(m);
@@ -1682,7 +1892,16 @@ impl Client {
     /// Open a link, honouring OpenInApp and the "leaving Ferrocord" check (AlwaysTrust).
     pub fn open_url(&mut self, url: String, ctx: &egui::Context) {
         let url = if self.on("OpenInApp") { open_in_app(&url).unwrap_or(url) } else { url };
+        if let Some(code) = super::state::invite_code(&url) {
+            self.run(super::net::Do::InviteInfo(code.clone()));
+            self.modal = Some(Modal::AcceptInvite(code));
+            return;
+        }
         // Discord message links open inside the app.
+        if let Some((_, c, m)) = message_link_ids(&url) {
+            self.jump(c, m);
+            return;
+        }
         if let Some((g, c)) = parse_message_link(&url) {
             if g == "@me" {
                 self.selected_guild = None;

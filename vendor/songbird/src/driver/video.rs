@@ -28,6 +28,127 @@ pub struct VideoConfig {
     pub dave_group_id: Option<u64>,
     /// Filled in with a sender once the connection is up.
     pub slot: Arc<Mutex<Option<VideoSender>>>,
+    /// Where complete, decrypted H264 frames from other people go.
+    pub frames: Option<std::sync::mpsc::Sender<VideoFrame>>,
+    /// What we offer to send: "screen" for a stream, "video" for a camera.
+    pub kind: &'static str,
+}
+
+/// One H264 access unit from someone else (Annex-B, 4-byte start codes).
+#[derive(Clone, Debug)]
+pub struct VideoFrame {
+    pub user_id: u64,
+    pub ssrc: u32,
+    /// 90 kHz clock.
+    pub timestamp: u32,
+    pub data: Vec<u8>,
+}
+
+/// Puts RTP H264 payloads (RFC 6184: single NAL, STAP-A, FU-A) back together
+/// into whole frames. A frame with a missing packet is dropped.
+#[derive(Default)]
+pub struct Depacketizer {
+    ts: Option<u32>,
+    next_seq: Option<u16>,
+    buf: Vec<u8>,
+    broken: bool,
+}
+
+impl Depacketizer {
+    pub fn push(&mut self, seq: u16, ts: u32, marker: bool, payload: &[u8]) -> Option<Vec<u8>> {
+        if self.ts != Some(ts) {
+            self.ts = Some(ts);
+            self.buf.clear();
+            // A new frame can only be trusted if it starts right after the last packet we saw.
+            self.broken = self.next_seq.is_some_and(|n| n != seq) && !self.starts_frame(payload);
+        } else if self.next_seq.is_some_and(|n| n != seq) {
+            self.broken = true;
+        }
+        self.next_seq = Some(seq.wrapping_add(1));
+        if payload.is_empty() {
+            self.broken = true;
+        }
+        if !self.broken {
+            const START: [u8; 4] = [0, 0, 0, 1];
+            match payload[0] & 0x1F {
+                1..=23 => {
+                    self.buf.extend_from_slice(&START);
+                    self.buf.extend_from_slice(payload);
+                },
+                24 => {
+                    let mut rest = &payload[1..];
+                    while rest.len() >= 2 {
+                        let n = u16::from_be_bytes([rest[0], rest[1]]) as usize;
+                        if n == 0 || rest.len() < 2 + n {
+                            self.broken = true;
+                            break;
+                        }
+                        self.buf.extend_from_slice(&START);
+                        self.buf.extend_from_slice(&rest[2..2 + n]);
+                        rest = &rest[2 + n..];
+                    }
+                },
+                28 if payload.len() >= 2 => {
+                    let header = payload[1];
+                    if header & 0x80 != 0 {
+                        self.buf.extend_from_slice(&START);
+                        self.buf.push((payload[0] & 0xE0) | (header & 0x1F));
+                    } else if self.buf.is_empty() {
+                        self.broken = true;
+                    }
+                    self.buf.extend_from_slice(&payload[2..]);
+                },
+                _ => self.broken = true,
+            }
+        }
+        if marker {
+            let whole = !self.broken && !self.buf.is_empty();
+            let out = std::mem::take(&mut self.buf);
+            self.ts = None;
+            self.broken = false;
+            return whole.then_some(out);
+        }
+        None
+    }
+
+    fn starts_frame(&self, payload: &[u8]) -> bool {
+        match payload.first().map(|b| b & 0x1F) {
+            Some(28) => payload.get(1).is_some_and(|h| h & 0x80 != 0),
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod depacketizer_tests {
+    use super::Depacketizer;
+
+    #[test]
+    fn single_nals_and_fragments_make_one_frame() {
+        let mut d = Depacketizer::default();
+        assert_eq!(d.push(1, 90, false, &[0x67, 1, 2]), None);
+        // FU-A: type 5 (IDR) split in two.
+        assert_eq!(d.push(2, 90, false, &[0x7C, 0x85, 9, 9]), None);
+        let frame = d.push(3, 90, true, &[0x7C, 0x45, 8]).unwrap();
+        assert_eq!(frame, [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x65, 9, 9, 8]);
+    }
+
+    #[test]
+    fn stap_a_is_unpacked() {
+        let mut d = Depacketizer::default();
+        let frame = d.push(7, 1, true, &[24, 0, 2, 0x67, 1, 0, 1, 0x68]).unwrap();
+        assert_eq!(frame, [0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68]);
+    }
+
+    #[test]
+    fn a_lost_packet_drops_only_that_frame() {
+        let mut d = Depacketizer::default();
+        assert_eq!(d.push(1, 10, false, &[0x7C, 0x85, 1]), None);
+        // packet 2 lost
+        assert_eq!(d.push(3, 10, true, &[0x7C, 0x45, 3]), None);
+        assert_eq!(d.push(4, 20, true, &[0x41, 5]), Some(vec![0, 0, 0, 1, 0x41, 5]));
+    }
 }
 
 impl std::fmt::Debug for VideoConfig {

@@ -280,7 +280,15 @@ impl AuxNetwork {
                 )));
             },
             GatewayEvent::ClientConnect(ev) => {
-                debug!("Received discontinued ClientConnect: {:?}", ev);
+                // (Ferrocord) This is the video announcement: who sends on which video SSRC.
+                #[cfg(feature = "receive")]
+                {
+                    self.ssrc_signalling.video_ssrc_user.retain(|_, u| *u != ev.user_id);
+                    if ev.video_ssrc != 0 {
+                        self.ssrc_signalling.video_ssrc_user.insert(ev.video_ssrc, ev.user_id);
+                    }
+                }
+                debug!("Received video announcement: {:?}", ev);
             },
             GatewayEvent::ClientDisconnect(ev) => {
                 #[cfg(feature = "receive")]

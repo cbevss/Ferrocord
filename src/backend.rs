@@ -40,6 +40,8 @@ pub enum Event {
     Ready(Box<ReadyData>),
     GuildCreate(Guild),
     GuildRemove { id: String, kicked: bool },
+    /// A DM call started, changed (who is still being rung) or ended.
+    Call { channel_id: String, ringing: Vec<String>, ended: bool },
     ChannelUpsert(Channel),
     ChannelDelete(Channel),
     History { channel_id: String, messages: Vec<Message>, mode: HistoryMode },
@@ -58,11 +60,29 @@ pub enum Event {
     SingleMessage { key: String, message: Option<Message> },
     Raw { message_id: String, json: String },
     Translated { message_id: String, text: String, from: String },
+    /// A message you are sending, translated (or why it couldn't be).
+    TranslatedDraft { channel_id: String, original: String, result: Result<String, String> },
     Reactors { message_id: String, emoji: String, users: Vec<User> },
     Sessions(Vec<(String, String, String)>),
     FriendInvites(Vec<(String, String, u64)>),
     FileText { url: String, text: String },
     Dearrow { video_id: String, title: String },
+    ThreadUpsert { thread: Channel, created: bool },
+    ThreadDelete { id: String },
+    /// Every active thread in `channel_ids` (the whole server when `None`).
+    ThreadSync { guild_id: String, channel_ids: Option<Vec<String>>, threads: Vec<Channel> },
+    /// You joined or left a thread, or changed its notifications.
+    ThreadMember { thread_id: String, joined: bool, flags: Option<u64> },
+    ThreadMemberCount { thread_id: String, count: u64 },
+    PinsChanged { channel_id: String },
+    /// A channel was marked read (or unread) here or on another device.
+    Acked { channel_id: String, message_id: String, mentions: u32 },
+    GuildExpressions { guild_id: String, emojis: Option<Vec<Emoji>>, stickers: Option<Vec<Sticker>> },
+    RoleUpsert { guild_id: String, role: Role },
+    RoleDelete { guild_id: String, role_id: String },
+    ChannelNotify { guild_id: String, data: Value },
+    /// The answer to a `Command::Rest`.
+    Rest { done: Done, result: Result<Value, String> },
     GuildMemberUpdate { guild_id: String, user_id: String, roles: Vec<String>, nick: Option<String> },
     DmOpened(String),
     /// Slash commands available in a server (key = guild ID), a DM (key = channel ID), or "user" (your own apps).
@@ -86,6 +106,57 @@ pub enum HistoryMode {
     FromStart,
 }
 
+/// What a `Command::Rest` was for, so the answer ends up in the right place.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Done {
+    /// Only report problems.
+    Nothing,
+    /// Keep the answer under this name for a settings page.
+    Store(&'static str),
+    /// Say this when it worked.
+    Say(&'static str),
+    /// The answer is your own account, changed.
+    Me(&'static str),
+    /// The server's events changed: say so and list them again.
+    EventMade(String, &'static str),
+    /// A member left the member list (kicked or banned).
+    MemberGone(String, &'static str),
+    /// The answer is a member, changed.
+    Member(&'static str),
+    /// Messages around one, to jump to it.
+    Around { channel_id: String, message_id: String },
+    /// A page of threads or forum posts for a channel.
+    Threads { channel_id: String, key: String, offset: usize },
+    ThreadCreated { open: bool, first: Option<String> },
+    Pins { channel_id: String },
+    Search { seq: u64 },
+    Mentions { more: bool },
+    Gifs { query: String },
+    GifCategories,
+    StickerPacks,
+    InviteMade { channel_id: String },
+    InviteInfo { code: String },
+    /// Created or joined a server; go there.
+    GuildReady,
+    ChannelMade { guild_id: String },
+    Bans { guild_id: String },
+    GuildInvites { guild_id: String },
+    Events { guild_id: String },
+    /// The opening messages of some forum posts.
+    Openers { ids: Vec<String> },
+    /// Opened a DM; now send this in it.
+    DmThenSay(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
 #[derive(Clone)]
 pub struct Upload {
     pub name: String,
@@ -96,7 +167,14 @@ pub struct Upload {
 pub enum Command {
     /// `after: Some("0")` loads from the very first message.
     LoadMessages { channel_id: String, before: Option<String>, after: Option<String> },
+    /// Any other request; the answer comes back as `Event::Rest`.
+    Rest { method: Method, path: String, body: Option<Value>, done: Done },
+    /// A forum post with files attached.
+    PostWithFiles { path: String, body: Value, files: Vec<Upload>, done: Done },
+    /// A form with text fields and one file, the way sticker upload wants it.
+    Form { path: String, fields: Vec<(&'static str, String)>, file: Upload, mime: &'static str, done: Done },
     Send { channel_id: String, content: String, reply: Option<(String, bool)>, silent: bool, files: Vec<Upload> },
+    SendStickers { channel_id: String, ids: Vec<String> },
     Edit { channel_id: String, message_id: String, content: String },
     Delete { channel_id: String, message_id: String },
     React { channel_id: String, message_id: String, emoji: String, add: bool },
@@ -115,7 +193,8 @@ pub enum Command {
     LogoutSession(String),
     FetchFriendInvites,
     CreateFriendInvite,
-    Translate { message_id: String, text: String, target: String },
+    Translate { message_id: String, text: String, source: String, target: String },
+    TranslateDraft { channel_id: String, text: String, source: String, target: String },
     Download { url: String, filename: String },
     FetchText { url: String },
     GuildSettings { guild_id: String, muted: bool, suppress_everyone: bool },
@@ -138,6 +217,11 @@ pub enum Command {
     /// Go Live: share the screen into the voice channel we're in.
     StartStream { guild_id: Option<String>, channel_id: String },
     StopStream,
+    /// Watch someone's Go Live stream (`key` is its stream key), or stop.
+    WatchStream { key: String },
+    StopWatching,
+    /// Turn our camera on or off in the voice channel we're in.
+    Camera { guild_id: Option<String>, channel_id: String, mute: bool, deaf: bool, on: bool },
 }
 
 /// The gateway session ID; interactions have to name it.
@@ -149,6 +233,24 @@ static VOICE_TX: std::sync::Mutex<Option<UnboundedSender<crate::voice::VoiceCmd>
 
 /// The key of our own Go Live stream while it's up.
 static STREAM_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The key of the stream we're watching.
+static WATCH_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Whether our camera is on, so mute changes don't switch it off.
+static CAMERA_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn camera_on() -> bool {
+    CAMERA_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn is_watched(d: &Value) -> bool {
+    let key = d["stream_key"].as_str();
+    key.is_some() && WATCH_KEY.lock().map(|k| k.as_deref() == key).unwrap_or(false)
+}
+
+fn stop_watching() -> Option<String> {
+    WATCH_KEY.lock().ok().and_then(|mut k| k.take())
+}
 
 fn is_my_stream(d: &Value) -> bool {
     let key = d["stream_key"].as_str();
@@ -249,6 +351,25 @@ pub enum LoginResult {
     Token(String),
     /// 2FA is on; call `submit_mfa` (code) or `submit_mfa_webauthn` (passkey).
     NeedsMfa(MfaChallenge),
+}
+
+/// The translated text and the language it was in, from Google Translate's answer.
+pub fn parse_translation(v: &Value) -> Option<(String, String)> {
+    let text: String = v[0].as_array()?.iter().filter_map(|p| p[0].as_str()).collect();
+    (!text.is_empty()).then(|| (text, v[2].as_str().unwrap_or("?").to_owned()))
+}
+
+async fn google_translate(text: &str, source: &str, target: &str) -> Result<(String, String)> {
+    let source = if source.is_empty() { "auto" } else { source };
+    let v: Value = http_client()
+        .get("https://translate.googleapis.com/translate_a/single")
+        .query(&[("client", "gtx"), ("sl", source), ("tl", target), ("dt", "t"), ("q", text)])
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    parse_translation(&v).context("Google Translate sent back nothing")
 }
 
 fn http_client() -> reqwest::Client {
@@ -422,6 +543,21 @@ impl Http {
         self.post_multipart(&format!("/channels/{channel_id}/messages"), payload, files).await
     }
 
+    async fn post_form(&self, path: &str, fields: &[(&'static str, String)], file: &Upload, mime: &str) -> Result<Value> {
+        for _ in 0..3 {
+            let mut form = reqwest::multipart::Form::new();
+            for (k, v) in fields {
+                form = form.text(*k, v.clone());
+            }
+            form = form.part("file", reqwest::multipart::Part::bytes(file.bytes.clone()).file_name(file.name.clone()).mime_str(mime)?);
+            let resp = self.client.post(format!("{API}{path}")).header("Authorization", &self.token).timeout(Duration::from_secs(300)).multipart(form).send().await?;
+            if let Some(v) = handle_response(resp).await? {
+                return Ok(v);
+            }
+        }
+        bail!("Rate limited, try again in a moment")
+    }
+
     async fn post_multipart(&self, path: &str, payload: Value, files: Vec<Upload>) -> Result<Value> {
         for _ in 0..3 {
             let mut form = reqwest::multipart::Form::new().text("payload_json", payload.to_string());
@@ -474,7 +610,7 @@ pub fn nonce() -> String {
     (ms.saturating_sub(1_420_070_400_000) << 22).to_string()
 }
 
-fn encode(s: &str) -> String {
+pub fn encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -544,6 +680,10 @@ async fn command_loop(http: Arc<Http>, mut rx: UnboundedReceiver<Command>, gw: U
                 if let Some(key) = key {
                     let _ = gw.send(json!({ "op": 19, "d": { "stream_key": key } }));
                 }
+                if let Some(key) = stop_watching() {
+                    let _ = gw.send(json!({ "op": 19, "d": { "stream_key": key } }));
+                }
+                CAMERA_ON.store(false, std::sync::atomic::Ordering::Relaxed);
                 voice_send(crate::voice::VoiceCmd::Leave);
                 let _ = gw.send(json!({ "op": 4, "d": {
                     "guild_id": guild_id, "channel_id": null,
@@ -554,7 +694,29 @@ async fn command_loop(http: Arc<Http>, mut rx: UnboundedReceiver<Command>, gw: U
                 voice_send(crate::voice::VoiceCmd::Deaf(deaf));
                 let _ = gw.send(json!({ "op": 4, "d": {
                     "guild_id": guild_id, "channel_id": channel_id,
-                    "self_mute": mute, "self_deaf": deaf, "self_video": false } }));
+                    "self_mute": mute, "self_deaf": deaf, "self_video": camera_on() } }));
+            }
+            Command::Camera { guild_id, channel_id, mute, deaf, on } => {
+                CAMERA_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+                voice_send(crate::voice::VoiceCmd::Camera(on));
+                let _ = gw.send(json!({ "op": 4, "d": {
+                    "guild_id": guild_id, "channel_id": channel_id,
+                    "self_mute": mute, "self_deaf": deaf, "self_video": on } }));
+            }
+            Command::WatchStream { key } => {
+                if let Some(old) = stop_watching() {
+                    let _ = gw.send(json!({ "op": 19, "d": { "stream_key": old } }));
+                }
+                if let Ok(mut k) = WATCH_KEY.lock() {
+                    *k = Some(key.clone());
+                }
+                let _ = gw.send(json!({ "op": 20, "d": { "stream_key": key } }));
+            }
+            Command::StopWatching => {
+                if let Some(key) = stop_watching() {
+                    let _ = gw.send(json!({ "op": 19, "d": { "stream_key": key } }));
+                }
+                voice_send(crate::voice::VoiceCmd::WatchEnd);
             }
             Command::VoicePrefs(p) => voice_send(crate::voice::VoiceCmd::Prefs(p)),
             Command::StartStream { guild_id, channel_id } => {
@@ -581,7 +743,7 @@ async fn command_loop(http: Arc<Http>, mut rx: UnboundedReceiver<Command>, gw: U
                 let mut channels = serde_json::Map::new();
                 channels.insert(channel_id, json!([[0, 99]]));
                 let mut subs = serde_json::Map::new();
-                subs.insert(guild_id, json!({ "typing": true, "activities": true, "threads": false, "channels": channels }));
+                subs.insert(guild_id, json!({ "typing": true, "activities": true, "threads": true, "channels": channels }));
                 let _ = gw.send(json!({ "op": 37, "d": { "subscriptions": subs } }));
             }
             other => {
@@ -606,6 +768,9 @@ async fn run_command(cmd: Command, http: &Http, n: &Notifier) -> Result<()> {
         | Command::VoiceSelf { .. }
         | Command::VoicePrefs(_)
         | Command::StartStream { .. }
+        | Command::WatchStream { .. }
+        | Command::StopWatching
+        | Command::Camera { .. }
         | Command::StopStream => {}
         Command::LoadMessages { channel_id, before, after } => {
             let mut path = format!("/channels/{channel_id}/messages?limit=50");
@@ -625,6 +790,44 @@ async fn run_command(cmd: Command, http: &Http, n: &Notifier) -> Result<()> {
                 (None, None) => HistoryMode::Latest,
             };
             n.send(Event::History { channel_id, messages, mode });
+        }
+        Command::Rest { method, path, body, done } => {
+            let m = match method {
+                Method::Get => M::GET,
+                Method::Post => M::POST,
+                Method::Put => M::PUT,
+                Method::Patch => M::PATCH,
+                Method::Delete => M::DELETE,
+            };
+            let mut result = http.request(m.clone(), &path, body.clone()).await;
+            // Search answers "still indexing, try again" the first time.
+            for _ in 0..5 {
+                match &result {
+                    Ok(v) if v["code"].as_u64() == Some(110000) => {
+                        let wait = v["retry_after"].as_f64().unwrap_or(1.0).clamp(0.5, 10.0);
+                        tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+                        result = http.request(m.clone(), &path, body.clone()).await;
+                    }
+                    _ => break,
+                }
+            }
+            n.send(Event::Rest { done, result: result.map_err(|e| e.to_string()) });
+        }
+        Command::Form { path, fields, file, mime, done } => {
+            let result = http.post_form(&path, &fields, &file, mime).await;
+            n.send(Event::Rest { done, result: result.map_err(|e| e.to_string()) });
+        }
+        Command::PostWithFiles { path, body, files, done } => {
+            let result = if files.is_empty() {
+                http.request(M::POST, &path, Some(body)).await
+            } else {
+                http.post_multipart(&path, body, files).await
+            };
+            n.send(Event::Rest { done, result: result.map_err(|e| e.to_string()) });
+        }
+        Command::SendStickers { channel_id, ids } => {
+            let body = json!({ "content": "", "nonce": nonce(), "tts": false, "sticker_ids": ids });
+            http.request(M::POST, &format!("/channels/{channel_id}/messages"), Some(body)).await.with_context(|| "Couldn't send sticker")?;
         }
         Command::Edit { channel_id, message_id, content } => {
             http.request(M::PATCH, &format!("/channels/{channel_id}/messages/{message_id}"), Some(json!({ "content": content })))
@@ -750,19 +953,14 @@ async fn run_command(cmd: Command, http: &Http, n: &Notifier) -> Result<()> {
             let v = http.request(M::GET, "/users/@me/invites", None).await?;
             n.send(Event::FriendInvites(parse_invites(&v)));
         }
-        Command::Translate { message_id, text, target } => {
-            let client = http_client();
-            let v: Value = client
-                .get("https://translate.googleapis.com/translate_a/single")
-                .query(&[("client", "gtx"), ("sl", "auto"), ("tl", target.as_str()), ("dt", "t"), ("q", text.as_str())])
-                .send()
-                .await?
-                .json()
-                .await?;
-            let translated: String =
-                v[0].as_array().map(|parts| parts.iter().filter_map(|p| p[0].as_str()).collect()).unwrap_or_default();
-            let from = v[2].as_str().unwrap_or("?").to_owned();
+        Command::Translate { message_id, text, source, target } => {
+            let (translated, from) = google_translate(&text, &source, &target).await?;
             n.send(Event::Translated { message_id, text: translated, from });
+        }
+        Command::TranslateDraft { channel_id, text, source, target } => {
+            // Always answer, so the message box is never left waiting.
+            let result = google_translate(&text, &source, &target).await.map(|t| t.0).map_err(|e| e.to_string());
+            n.send(Event::TranslatedDraft { channel_id, original: text, result });
         }
         Command::Download { url, filename } => {
             let bytes = http_client().get(&url).send().await?.bytes().await?;
@@ -1129,7 +1327,13 @@ fn parse_ready(d: &Value, me: &User) -> ReadyData {
         if e["suppress_everyone"].as_bool() == Some(true) {
             mutes.suppress_everyone.push(gid.clone());
         }
+        if let Some(n) = e["message_notifications"].as_u64().filter(|n| *n < 3) {
+            mutes.notify.insert(gid.clone(), n as u8);
+        }
         for o in e["channel_overrides"].as_array().into_iter().flatten() {
+            if let (Some(c), Some(n)) = (str_of(o, "channel_id"), o["message_notifications"].as_u64().filter(|n| *n < 3)) {
+                mutes.notify.insert(c, n as u8);
+            }
             if o["muted"].as_bool() == Some(true) {
                 if let Some(c) = str_of(o, "channel_id") {
                     mutes.channels.push(c);
@@ -1154,6 +1358,7 @@ fn dispatch(kind: &str, d: &Value, n: &Notifier, s: &mut Session) {
             if let Ok(mut g) = ME_ID.lock() {
                 g.clone_from(&me.id);
             }
+            crate::video::set_premium(me.premium_type);
             n.send(Event::Ready(Box::new(parse_ready(d, &me))));
             for g in d["guilds"].as_array().into_iter().flatten() {
                 let gid = g["id"].as_str();
@@ -1165,6 +1370,23 @@ fn dispatch(kind: &str, d: &Value, n: &Notifier, s: &mut Session) {
             }
         }
         "RESUMED" => n.send(Event::Status(String::new())),
+        "VOICE_CHANNEL_EFFECT_SEND" => {
+            // Someone played a soundboard sound in our voice channel: fetch it and play it.
+            if let Some(id) = crate::ui::vc_more::sound_id(d) {
+                let volume = d["sound_volume"].as_f64().unwrap_or(1.0) as f32;
+                tokio::spawn(async move {
+                    let got = http_client().get(format!("https://cdn.discordapp.com/soundboard-sounds/{id}")).send().await;
+                    if let Ok(resp) = got {
+                        if let Ok(bytes) = resp.bytes().await {
+                            // Sounds are small; ignore anything that isn't.
+                            if bytes.len() <= 2 * 1024 * 1024 {
+                                voice_send(crate::voice::VoiceCmd::PlaySound { bytes: bytes.to_vec(), volume: volume.clamp(0.0, 1.0) });
+                            }
+                        }
+                    }
+                });
+            }
+        }
         "VOICE_STATE_UPDATE" => {
             let Some(vs) = VoiceState::from_json(d, None) else { return };
             if vs.user_id == s.me {
@@ -1185,6 +1407,20 @@ fn dispatch(kind: &str, d: &Value, n: &Notifier, s: &mut Session) {
             if let Some(token) = str_of(d, "token") {
                 voice_send(crate::voice::VoiceCmd::ServerUpdate { token, endpoint: str_of(d, "endpoint") });
             }
+        }
+        "STREAM_CREATE" if is_watched(d) => {
+            if let Some(rtc_server_id) = id_of(&d["rtc_server_id"]) {
+                voice_send(crate::voice::VoiceCmd::WatchCreate { rtc_server_id, rtc_channel_id: id_of(&d["rtc_channel_id"]) });
+            }
+        }
+        "STREAM_SERVER_UPDATE" if is_watched(d) => {
+            if let Some(token) = str_of(d, "token") {
+                voice_send(crate::voice::VoiceCmd::WatchServer { token, endpoint: str_of(d, "endpoint") });
+            }
+        }
+        "STREAM_DELETE" if is_watched(d) => {
+            stop_watching();
+            voice_send(crate::voice::VoiceCmd::WatchEnd);
         }
         "STREAM_CREATE" if is_my_stream(d) => {
             if let Some(rtc_server_id) = id_of(&d["rtc_server_id"]) {
@@ -1217,6 +1453,12 @@ fn dispatch(kind: &str, d: &Value, n: &Notifier, s: &mut Session) {
                 }
             }
         }
+        "CALL_CREATE" | "CALL_UPDATE" | "CALL_DELETE" => {
+            if let Some(channel_id) = str_of(d, "channel_id") {
+                let ringing = d["ringing"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+                n.send(Event::Call { channel_id, ringing, ended: kind == "CALL_DELETE" });
+            }
+        }
         "GUILD_DELETE" => {
             if d["unavailable"].as_bool() != Some(true) {
                 if let Some(id) = str_of(d, "id") {
@@ -1232,6 +1474,96 @@ fn dispatch(kind: &str, d: &Value, n: &Notifier, s: &mut Session) {
         "CHANNEL_DELETE" => {
             if let Some(c) = Channel::from_json(d, None, &HashMap::new()) {
                 n.send(Event::ChannelDelete(c));
+            }
+        }
+        "THREAD_CREATE" | "THREAD_UPDATE" => {
+            if let Some(thread) = Channel::from_json(d, None, &HashMap::new()) {
+                let created = kind == "THREAD_CREATE" && d["newly_created"].as_bool().unwrap_or(false);
+                n.send(Event::ThreadUpsert { thread, created });
+            }
+        }
+        "THREAD_DELETE" => {
+            if let Some(id) = str_of(d, "id") {
+                n.send(Event::ThreadDelete { id });
+            }
+        }
+        "THREAD_LIST_SYNC" => {
+            let Some(guild_id) = str_of(d, "guild_id") else { return };
+            // Which of these you're in comes separately.
+            let mine: HashMap<&str, u64> = d["members"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|m| Some((m["id"].as_str()?, m["flags"].as_u64().unwrap_or(0)))).collect())
+                .unwrap_or_default();
+            let threads = d["threads"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|t| Channel::from_json(t, Some(&guild_id), &HashMap::new()))
+                        .map(|mut t| {
+                            if let Some(flags) = mine.get(t.id.as_str()) {
+                                t.joined = true;
+                                t.notify_flags = *flags;
+                            }
+                            t
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let channel_ids = d["channel_ids"].as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect());
+            n.send(Event::ThreadSync { guild_id, channel_ids, threads });
+        }
+        "THREAD_MEMBER_UPDATE" => {
+            if let Some(thread_id) = str_of(d, "id") {
+                n.send(Event::ThreadMember { thread_id, joined: true, flags: d["flags"].as_u64() });
+            }
+        }
+        "THREAD_MEMBERS_UPDATE" => {
+            let Some(thread_id) = str_of(d, "id") else { return };
+            if let Some(count) = d["member_count"].as_u64() {
+                n.send(Event::ThreadMemberCount { thread_id: thread_id.clone(), count });
+            }
+            let added = d["added_members"].as_array().is_some_and(|a| a.iter().any(|m| m["user_id"].as_str() == Some(&s.me)));
+            let removed = d["removed_member_ids"].as_array().is_some_and(|a| a.iter().any(|m| m.as_str() == Some(&s.me)));
+            if added || removed {
+                n.send(Event::ThreadMember { thread_id, joined: added, flags: None });
+            }
+        }
+        "CHANNEL_PINS_UPDATE" => {
+            if let Some(channel_id) = str_of(d, "channel_id") {
+                n.send(Event::PinsChanged { channel_id });
+            }
+        }
+        "MESSAGE_ACK" => {
+            if let (Some(channel_id), Some(message_id)) = (str_of(d, "channel_id"), str_of(d, "message_id")) {
+                n.send(Event::Acked { channel_id, message_id, mentions: d["mention_count"].as_u64().unwrap_or(0) as u32 });
+            }
+        }
+        "GUILD_EMOJIS_UPDATE" | "GUILD_STICKERS_UPDATE" => {
+            let Some(guild_id) = str_of(d, "guild_id") else { return };
+            // Reuse the server parser for the two lists.
+            let parsed = Guild::from_json(&json!({ "id": guild_id, "emojis": d["emojis"], "stickers": d["stickers"] }), &s.me, None);
+            let Some(g) = parsed else { return };
+            n.send(Event::GuildExpressions {
+                guild_id,
+                emojis: d["emojis"].is_array().then_some(g.emojis),
+                stickers: d["stickers"].is_array().then_some(g.stickers),
+            });
+        }
+        "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
+            let Some(guild_id) = str_of(d, "guild_id") else { return };
+            let parsed = Guild::from_json(&json!({ "id": guild_id, "roles": [d["role"]] }), &s.me, None);
+            if let Some(role) = parsed.and_then(|g| g.roles.into_iter().next()) {
+                n.send(Event::RoleUpsert { guild_id, role });
+            }
+        }
+        "GUILD_ROLE_DELETE" => {
+            if let (Some(guild_id), Some(role_id)) = (str_of(d, "guild_id"), str_of(d, "role_id")) {
+                n.send(Event::RoleDelete { guild_id, role_id });
+            }
+        }
+        "USER_GUILD_SETTINGS_UPDATE" => {
+            if let Some(guild_id) = str_of(d, "guild_id") {
+                n.send(Event::ChannelNotify { guild_id, data: d.clone() });
             }
         }
         "MESSAGE_CREATE" => {
@@ -1441,6 +1773,68 @@ mod tests {
     }
 
     #[test]
+    fn thread_events_parse() {
+        let (n, rx) = notifier();
+        let mut s = Session { me: "10".into(), ..Default::default() };
+        let meta = json!({ "archived": false, "locked": true, "auto_archive_duration": 1440 });
+        let t = |id: &str| json!({ "id": id, "type": 11, "name": "fix it", "parent_id": "5", "owner_id": "20", "message_count": 7, "member_count": 3, "thread_metadata": meta, "applied_tags": ["t1"], "flags": 2 });
+        dispatch("THREAD_LIST_SYNC", &json!({ "guild_id": "1", "channel_ids": ["5"], "threads": [t("50"), t("51")], "members": [{ "id": "51", "user_id": "10", "flags": 4 }] }), &n, &mut s);
+        let Ok(Event::ThreadSync { guild_id, channel_ids, threads }) = rx.try_recv() else { panic!() };
+        assert_eq!((guild_id.as_str(), channel_ids), ("1", Some(vec!["5".to_string()])));
+        assert!(!threads[0].joined && threads[1].joined);
+        assert_eq!(threads[1].notify_flags, THREAD_ONLY_MENTIONS);
+        assert!(threads[0].is_thread() && threads[0].is_text_like() && threads[0].locked() && threads[0].pinned_post());
+        assert_eq!((threads[0].message_count, threads[0].applied_tags.len()), (7, 1));
+        assert_eq!(threads[0].guild_id.as_deref(), Some("1"));
+
+        dispatch("THREAD_MEMBERS_UPDATE", &json!({ "id": "50", "guild_id": "1", "member_count": 4, "added_members": [{ "user_id": "10" }] }), &n, &mut s);
+        assert!(matches!(rx.try_recv(), Ok(Event::ThreadMemberCount { count: 4, .. })));
+        assert!(matches!(rx.try_recv(), Ok(Event::ThreadMember { joined: true, .. })));
+        dispatch("THREAD_MEMBERS_UPDATE", &json!({ "id": "50", "guild_id": "1", "member_count": 3, "removed_member_ids": ["10"] }), &n, &mut s);
+        rx.try_recv().ok();
+        assert!(matches!(rx.try_recv(), Ok(Event::ThreadMember { joined: false, .. })));
+        dispatch("THREAD_DELETE", &json!({ "id": "50", "guild_id": "1", "parent_id": "5", "type": 11 }), &n, &mut s);
+        assert!(matches!(rx.try_recv(), Ok(Event::ThreadDelete { id }) if id == "50"));
+        dispatch("MESSAGE_ACK", &json!({ "channel_id": "5", "message_id": "9", "mention_count": 2 }), &n, &mut s);
+        assert!(matches!(rx.try_recv(), Ok(Event::Acked { mentions: 2, .. })));
+    }
+
+    #[test]
+    fn forum_tags_stickers_and_message_threads_parse() {
+        let g = Guild::from_json(
+            &json!({ "id": "1", "stickers": [{ "id": "8", "name": "wave", "format_type": 4 }],
+                "roles": [{ "id": "1", "name": "@everyone", "permissions": "1024" }], "members": [{ "user": { "id": "10" }, "roles": [] }],
+                "channels": [{ "id": "5", "type": 15, "name": "help", "flags": 16, "default_sort_order": 1, "default_forum_layout": 2,
+                    "default_reaction_emoji": { "emoji_id": null, "emoji_name": "👍" },
+                    "available_tags": [{ "id": "t1", "name": "Solved", "moderated": true, "emoji_id": null, "emoji_name": "✅" }, { "id": "t2", "name": "Bug" }] }],
+                "threads": [{ "id": "50", "type": 11, "parent_id": "5", "thread_metadata": {}, "member": { "flags": 2 } },
+                            { "id": "51", "type": 12, "parent_id": "5", "thread_metadata": {} }] }),
+            "10",
+            None,
+        )
+        .unwrap();
+        let forum = &g.channels[0];
+        assert!(forum.is_forum() && !forum.is_text_like() && forum.flags & CH_FLAG_REQUIRE_TAG != 0);
+        assert_eq!(forum.tags[0].emoji.as_ref().unwrap().name, "✅");
+        assert!(forum.tags[0].moderated && forum.tags[1].emoji.is_none());
+        assert_eq!((forum.default_sort, forum.default_layout), (Some(1), 2));
+        assert_eq!(forum.default_reaction.as_ref().unwrap().name, "👍");
+        assert!(g.stickers[0].url(160).unwrap().contains(".gif"));
+        assert!(g.threads[0].joined);
+        assert!(g.can_view("10", &g.threads[0]), "thread follows its channel");
+        assert!(!g.can_view("10", &g.threads[1]), "private thread you're not in stays hidden");
+
+        let m = Message::from_json(&json!({ "id": "50", "channel_id": "5", "guild_id": "1", "author": { "id": "2" }, "pinned": true,
+            "sticker_items": [{ "id": "9", "name": "hi", "format_type": 3 }],
+            "thread": { "id": "50", "type": 11, "name": "talk", "parent_id": "5", "message_count": 3, "thread_metadata": { "archived": true } } }))
+        .unwrap();
+        assert!(m.pinned && m.thread.as_ref().unwrap().archived());
+        assert!(m.stickers[0].url(160).is_none());
+        let m = Message::from_json(&json!({ "id": "1", "channel_id": "5", "author": { "id": "2" } })).unwrap();
+        assert!(m.thread.is_none());
+    }
+
+    #[test]
     fn member_list_ops_parse() {
         let (n, rx) = notifier();
         let mut s = Session::default();
@@ -1490,5 +1884,19 @@ mod tests {
         let err = http.request(reqwest::Method::GET, "/users/@me", None).await.unwrap_err();
         println!("rest said: {err}");
         assert!(err.to_string().contains("401"));
+    }
+}
+
+#[cfg(test)]
+mod translate_tests {
+    use super::parse_translation;
+    use serde_json::json;
+
+    #[test]
+    fn the_translators_answer_is_joined_up() {
+        let v = json!([[["Hello ", "Hola ", null], ["world", "mundo", null]], null, "es"]);
+        assert_eq!(parse_translation(&v), Some(("Hello world".to_owned(), "es".to_owned())));
+        assert_eq!(parse_translation(&json!({ "error": 1 })), None);
+        assert_eq!(parse_translation(&json!([[], null, "es"])), None);
     }
 }

@@ -3,6 +3,8 @@
 pub mod chat;
 pub mod client;
 pub mod components;
+pub mod forum;
+pub mod history;
 pub mod icons;
 pub mod imgload;
 pub mod interact;
@@ -10,8 +12,22 @@ pub mod layout;
 pub mod login;
 pub mod markup;
 pub mod members;
+pub mod net;
+pub mod keys;
+pub mod manage;
+pub mod manage2;
+pub mod manage3;
+pub mod picker;
+pub mod settings_more;
+pub mod translate;
+pub mod vc_more;
+pub mod popovers;
 pub mod popups;
+pub mod servers;
+pub mod search;
+pub mod state;
 pub mod suggest;
+pub mod threads;
 pub mod voice_ui;
 pub mod settings_ui;
 pub mod widgets;
@@ -231,7 +247,9 @@ impl eframe::App for FerroApp {
             if c.ready {
                 popups::profile_popout(&ctx, c, &mut acts);
                 popups::modals(&ctx, c, &mut acts);
-                popups::emoji_picker(&ctx, c, &mut acts);
+                popovers::show(&ctx, c, &mut acts);
+                picker::show(&ctx, c, &mut acts);
+                manage::incoming_call(&ctx, c, &mut acts);
                 toasts(&ctx, c);
                 if c.on("oneko") {
                     self.oneko.show(&ctx);
@@ -315,6 +333,32 @@ fn title_bar(ui: &mut Ui, rect: Rect, title: &str, c: Option<&Client>, acts: &mu
     } else if drag.drag_started() {
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
+    // Back / forward, centred over the server list
+    if let Some(c) = c {
+        let mid = rect.left() + layout::RAIL_W / 2.0;
+        for (icon, on, tip, dx) in [(Icon::ArrowLeft, c.history.can_back(), "Back", -16.0), (Icon::ArrowRight, c.history.can_forward(), "Forward", 16.0)] {
+            let r = Rect::from_center_size(pos2(mid + dx, rect.center().y), Vec2::splat(24.0));
+            let resp = ui.interact(r, Id::new(("tb-nav", tip)), Sense::click());
+            if on && resp.hovered() {
+                ui.painter().rect_filled(r, 6.0, pal.hover);
+                ctx.set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let col = if !on { pal.channel.gamma_multiply(0.45) } else if resp.hovered() { pal.header } else { pal.secondary };
+            icons::paint(ui.painter(), Rect::from_center_size(r.center(), Vec2::splat(16.0)), icon, col);
+            if on && resp.on_hover_text(tip).clicked() {
+                acts.push(if icon == Icon::ArrowLeft { Action::GoBack } else { Action::GoForward });
+            }
+        }
+        // Mouse side buttons and Alt+arrows do the same.
+        // Mouse side buttons; the keyboard shortcuts are in Settings > Keybinds.
+        keys::run(&ctx, c, acts);
+        let (b, fwd) = ctx.input(|i| (i.pointer.button_clicked(egui::PointerButton::Extra1), i.pointer.button_clicked(egui::PointerButton::Extra2)));
+        if b {
+            acts.push(Action::GoBack);
+        } else if fwd {
+            acts.push(Action::GoForward);
+        }
+    }
     // Title in the middle with a small icon
     let tw = text_width(&ctx, title, fm(14.0));
     let cx = rect.center().x;
@@ -391,7 +435,9 @@ fn title_bar(ui: &mut Ui, rect: Rect, title: &str, c: Option<&Client>, acts: &mu
         }
         let inbox = small(Icon::Inbox, "Inbox", "inbox");
         if inbox.clicked() {
-            acts.push(Action::Toast("The mentions inbox isn't built yet.".into()));
+            let open = matches!(c.more.popover, Some(state::Popover::Inbox { .. }));
+            let pop = state::Popover::Inbox { tab: state::InboxTab::ForYou, anchor: inbox.rect.right_bottom() };
+            acts.push(Action::Do(if open { net::Do::ClosePopover } else { net::Do::Popover(pop) }));
         }
         if c.on("VencordToolbox") {
             let tb = small(Icon::Toolbox, "Toolbox", "toolbox");
@@ -432,11 +478,13 @@ fn resize_edges(ui: &mut Ui, full: Rect) {
 
 fn main_layout(ui: &mut Ui, body: Rect, c: &mut Client, acts: &mut Vec<Action>, dm_filter: &mut String) {
     let pal = p();
+    c.arrive();
+    c.history.visit(c.selected_guild.as_deref(), c.selected_channel.as_deref());
     if c.settings_open.is_some() {
         settings_ui::show(ui, body, c, acts);
         return;
     }
-    let panel = Rect::from_min_max(pos2(body.left() + 8.0, body.bottom() - 8.0 - layout::panel_h(c)), pos2(body.left() + layout::RAIL_W + layout::SIDEBAR_W - 8.0, body.bottom() - 8.0));
+    let panel = Rect::from_min_max(pos2(body.left() + 8.0, body.bottom() - 8.0 - layout::panel_h(c)), pos2(body.left() + layout::RAIL_W + layout::sidebar_w(c) - 8.0, body.bottom() - 8.0));
     let channel = c.selected_channel.as_deref().and_then(|id| c.find_channel(id)).cloned();
 
     if pal.panels {
@@ -466,19 +514,22 @@ fn main_layout(ui: &mut Ui, body: Rect, c: &mut Client, acts: &mut Vec<Action>, 
     }
 
     let rail_r = Rect::from_min_max(body.min, pos2(body.left() + layout::RAIL_W, body.bottom()));
-    let side_r = Rect::from_min_max(pos2(rail_r.right(), body.top()), pos2(rail_r.right() + layout::SIDEBAR_W, body.bottom()));
+    let side_r = Rect::from_min_max(pos2(rail_r.right(), body.top()), pos2(rail_r.right() + layout::sidebar_w(c), body.bottom()));
     let main_r = Rect::from_min_max(pos2(side_r.right(), body.top()), body.max);
     layout::rail(ui, rail_r, c, acts);
     layout::sidebar(ui, side_r, c, acts, dm_filter);
     ui.painter().rect_filled(main_r, 0.0, pal.chat);
-    // Thin border between the sidebar and chat, like Discord's.
-    ui.painter().line_segment([side_r.right_top(), side_r.right_bottom()], Stroke::new(1.0, pal.divider.gamma_multiply(0.5)));
+    // Discord outlines the channel list and chat together, with one round corner.
+    let frame = Rect::from_min_max(side_r.min, pos2(main_r.right() + 2.0, main_r.bottom() + 2.0));
+    ui.painter().rect_stroke(frame, egui::CornerRadius { nw: 12, ..Default::default() }, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
+    ui.painter().line_segment([side_r.right_top(), side_r.right_bottom()], Stroke::new(1.0, pal.border));
 
     match channel {
         None if c.selected_guild.is_none() => members::friends(ui, main_r, c, acts),
         None => empty_guild(ui, main_r),
         Some(ch) => chat_area(ui, main_r, c, &ch, acts),
     }
+    layout::resize_handle(ui, side_r, c, acts);
     layout::account_panel(ui, panel, c, acts);
 }
 
@@ -496,9 +547,64 @@ fn empty_guild(ui: &mut Ui, rect: Rect) {
 
 fn chat_area(ui: &mut Ui, rect: Rect, c: &mut Client, ch: &Channel, acts: &mut Vec<Action>) {
     let pal = p();
+    // A thread, or the form for a new one, open beside the chat.
+    let side = c.more.side.clone();
+    let side_w = match &side {
+        None => 0.0,
+        Some(_) if rect.width() < 640.0 => rect.width(),
+        Some(_) => c.settings.thread_width.clamp(320.0, rect.width() - 320.0),
+    };
+    let gap = if pal.panels && side_w > 0.0 && side_w < rect.width() { GAP } else { 0.0 };
+    let main = Rect::from_min_max(rect.min, pos2(rect.right() - side_w - gap, rect.bottom()));
+    let both = main.width() > 1.0;
+    if both {
+        chat_main(ui, main, c, ch, side.is_some(), acts);
+    }
+    let Some(side) = side else { return };
+    let r = Rect::from_min_max(pos2(rect.right() - side_w, rect.top()), rect.max);
+    ui.painter().rect_filled(r, 0.0, pal.chat);
+    match side {
+        state::Side::Thread(id) => match c.find_channel(&id).cloned() {
+            Some(t) => {
+                let hr = Rect::from_min_size(r.min, vec2(r.width(), chat::HEADER_H));
+                chat::header(ui, hr, c, &t, true, acts);
+                chat::column(ui, Rect::from_min_max(pos2(r.left(), hr.bottom()), r.max), c, &t, acts);
+            }
+            None => acts.push(Action::Do(net::Do::CloseSide)),
+        },
+        state::Side::New(nt) => threads::new_form(ui, r, c, nt, acts),
+    }
+    if pal.panels {
+        card_finish(ui.painter(), r);
+    } else if both {
+        ui.painter().line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, pal.border));
+    }
+    // Drag the edge between the two to resize.
+    if both {
+        let grip = Rect::from_min_max(pos2(r.left() - 4.0, r.top()), pos2(r.left() + 4.0, r.bottom()));
+        let resp = ui.interact(grip, Id::new("thread-resize"), Sense::click_and_drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            ui.painter().line_segment([r.left_top(), r.left_bottom()], Stroke::new(2.0, pal.accent));
+        }
+        if let Some(pt) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+            let w = (rect.right() - pt.x).clamp(320.0, rect.width() - 320.0).round();
+            if w != c.settings.thread_width {
+                acts.push(Action::Do(net::Do::SideWidth(w)));
+            }
+        }
+    }
+}
+
+/// The channel itself: header, messages (or a forum's posts) and the member list.
+fn chat_main(ui: &mut Ui, rect: Rect, c: &mut Client, ch: &Channel, side_open: bool, acts: &mut Vec<Action>) {
+    let pal = p();
     // Right-hand panel: member list, or the other person's profile in a DM.
     let dm_user = if ch.kind == CH_DM { ch.recipients.first().cloned() } else { None };
-    let side_w = if !c.show_members || rect.width() <= 760.0 {
+    let searching = c.more.search.open && !side_open && rect.width() > 640.0;
+    let side_w = if searching {
+        search::W.min(rect.width() - 320.0)
+    } else if side_open || ch.is_forum() || !c.show_members || rect.width() <= 760.0 {
         0.0
     } else if dm_user.is_some() {
         members::PROFILE_W
@@ -519,12 +625,14 @@ fn chat_area(ui: &mut Ui, rect: Rect, c: &mut Client, ch: &Channel, acts: &mut V
         ui.painter().rect_filled(card, 0.0, pal.chat);
     }
     let header_r = Rect::from_min_size(card.min, vec2(card.width(), chat::HEADER_H));
-    chat::header(ui, header_r, c, ch, acts);
+    chat::header(ui, header_r, c, ch, false, acts);
     let below = Rect::from_min_max(pos2(card.left(), header_r.bottom()), card.max);
     let mut chat_r = below;
     let side_r = side_r.or_else(|| (side_w > 0.0).then(|| Rect::from_min_max(pos2(below.right() - side_w, below.top()), below.max)));
     if let Some(r) = side_r {
-        if let Some(u) = &dm_user {
+        if searching {
+            search::panel(ui, r, c, acts);
+        } else if let Some(u) = &dm_user {
             members::dm_profile(ui, r, c, u, acts);
         } else {
             members::member_list(ui, r, c, ch, acts);
@@ -536,22 +644,13 @@ fn chat_area(ui: &mut Ui, rect: Rect, c: &mut Client, ch: &Channel, acts: &mut V
         }
     }
 
-    // Composer first, anchored to the bottom using last frame's height.
-    let h_id = Id::new(("composer-h", &ch.id));
-    let prev_h: f32 = ui.data(|d| d.get_temp(h_id)).unwrap_or(76.0);
-    let comp_r = Rect::from_min_max(pos2(chat_r.left(), chat_r.bottom() - prev_h), chat_r.max);
-    let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(comp_r.min, pos2(comp_r.right(), comp_r.top() + 600.0))).layout(egui::Layout::top_down(egui::Align::Min)));
-    cui.set_clip_rect(chat_r);
-    chat::composer(&mut cui, c, ch, acts);
-    let used = cui.min_rect().height();
-    if (used - prev_h).abs() > 0.5 {
-        ui.data_mut(|d| d.insert_temp(h_id, used));
-        ui.ctx().request_discard("composer height changed");
+    let stage_h = voice_ui::stage(ui, chat_r, c, ch, acts);
+    chat_r.min.y += stage_h;
+    if ch.is_forum() {
+        forum::view(ui, chat_r, c, ch, acts);
+    } else {
+        chat::column(ui, chat_r, c, ch, acts);
     }
-    let msg_r = Rect::from_min_max(chat_r.min, pos2(chat_r.right(), chat_r.bottom() - used));
-    let mut mui = ui.new_child(egui::UiBuilder::new().max_rect(msg_r).layout(egui::Layout::top_down(egui::Align::Min)));
-    mui.set_clip_rect(msg_r);
-    chat::messages(&mut mui, c, ch, acts);
     if pal.panels {
         card_finish(ui.painter(), card);
     }

@@ -27,13 +27,13 @@ pub struct Plugin {
 use Status::*;
 
 const VOICE: &str = "Builds on voice chat, which Ferrocord has now, but this extra isn't built yet.";
-const PICKER: &str = "Needs the GIF / sticker picker, which isn't built yet.";
+const PICKER: &str = "Builds on the GIF / sticker picker, which Ferrocord has now, but this extra isn't built yet.";
 const WEB: &str = "Fixes or extends Discord's web app internals; not needed in a native app.";
 const API: &str = "Internal Vencord API for other plugins; Ferrocord's plugins don't need it.";
 const SPOTIFY: &str = "Needs Spotify integration, which isn't built yet.";
-const SEARCH: &str = "Needs message search, which isn't built yet.";
+const SEARCH: &str = "Builds on message search, which Ferrocord has now, but this extra isn't built yet.";
 const ADMIN: &str = "Needs server management screens, which aren't built yet.";
-const EMOJI: &str = "Needs the emoji picker / autocomplete, which isn't built yet.";
+const EMOJI: &str = "Builds on the emoji picker, which Ferrocord has now, but this extra isn't built yet.";
 
 pub const ALL: &[Plugin] = &[
     Plugin { name: "AccountPanelServerProfile", desc: "Clicking your account panel opens your profile for the current server.", status: Ready },
@@ -190,7 +190,7 @@ pub const ALL: &[Plugin] = &[
     Plugin { name: "SupportHelper", desc: "Vencord support channel helper.", status: NotApplicable(API) },
     Plugin { name: "TextReplace", desc: "Your own find-and-replace rules for messages you send.", status: Ready },
     Plugin { name: "ThemeAttributes", desc: "Extra CSS hooks for themes.", status: NotApplicable(WEB) },
-    Plugin { name: "Translate", desc: "Translate a message from its menu (sends the text to Google Translate).", status: Ready },
+    Plugin { name: "Translate", desc: "Translate messages from their menu, and auto-translate what you send (text goes to Google Translate).", status: Ready },
     Plugin { name: "TypingIndicator", desc: "Typing dots next to channels where someone is typing.", status: Ready },
     Plugin { name: "TypingTweaks", desc: "Avatars and bold names in the \"is typing\" line.", status: Ready },
     Plugin { name: "USRBG", desc: "Community profile banners.", status: Planned("Needs the third-party USRBG service, not built yet.") },

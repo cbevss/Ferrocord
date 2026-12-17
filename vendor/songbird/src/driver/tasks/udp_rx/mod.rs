@@ -46,9 +46,67 @@ struct UdpRx {
     udp_socket: UdpSocket,
     dave_session: Arc<RwLock<Option<davey::DaveSession>>>,
     dave_protocol_version: Arc<AtomicU16>,
+    video: HashMap<RtpSsrc, crate::driver::video::Depacketizer>,
 }
 
 impl UdpRx {
+    /// (Ferrocord) Decrypt one H264 RTP packet, and hand over the frame once it is whole.
+    fn process_video(&mut self, mut packet: BytesMut) {
+        let Some(out) = self.config.video.as_ref().and_then(|v| v.frames.clone()) else {
+            return;
+        };
+        let marker = packet[1] & 0x80 != 0;
+        let seq = u16::from_be_bytes([packet[2], packet[3]]);
+        let ts = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
+        let DemuxedMut::Rtp(mut rtp) = demux::demux_mut(packet.as_mut()) else {
+            return;
+        };
+        let Ok((start, mut tail)) = self.cipher.decrypt_rtp_in_place(&mut rtp) else {
+            return;
+        };
+        let has_extension = rtp.get_extension() != 0;
+        let padded = rtp.get_padding() != 0;
+        let payload = rtp.payload();
+        if padded && payload.len() > tail {
+            tail += payload[payload.len() - tail - 1] as usize;
+        }
+        let ext_body = if has_extension && payload.len() >= 4 {
+            u16::from_be_bytes([payload[2], payload[3]]) as usize * 4
+        } else {
+            0
+        };
+        let from = start + ext_body;
+        let to = payload.len().saturating_sub(tail);
+        if from >= to {
+            return;
+        }
+        let Some(frame) = self.video.entry(ssrc).or_default().push(seq, ts, marker, &payload[from..to]) else {
+            return;
+        };
+        let Some(user) = self.ssrc_signalling.video_ssrc_user.get(&ssrc).map(|u| u.0) else {
+            return;
+        };
+        let n = frame.len();
+        let data = if self.dave_protocol_version.load(Ordering::Relaxed) != 0
+            && n >= 11
+            && frame[n - DAVE_MAGIC_MARKER.len()..] == DAVE_MAGIC_MARKER
+        {
+            let Ok(mut guard) = self.dave_session.write() else { return };
+            let Some(session) = guard.as_mut() else { return };
+            if !session.is_ready() {
+                return;
+            }
+            match session.decrypt(user, davey::MediaType::VIDEO, &frame) {
+                Ok(d) => d,
+                Err(_) => return,
+            }
+        } else {
+            frame
+        };
+        drop(out.send(crate::driver::video::VideoFrame { user_id: user, ssrc, timestamp: ts, data }));
+    }
+
     #[instrument(skip(self))]
     async fn run(&mut self, interconnect: &mut Interconnect) {
         let mut cleanup_time = Instant::now();
@@ -159,6 +217,18 @@ impl UdpRx {
         // to rebuild their context etc. (hence, the `let _ =` statements.), as it will
         // try to make contact every 20ms.
         let crypto_mode = self.crypto_mode;
+
+        // (Ferrocord) Video packets take their own path; retransmissions are ignored.
+        if packet.len() > 12 && packet[0] >> 6 == 2 {
+            let pt = packet[1] & 0x7F;
+            if pt == crate::driver::video::H264_RTX_PT {
+                return;
+            }
+            if pt == crate::driver::video::H264_PT {
+                self.process_video(packet);
+                return;
+            }
+        }
 
         match demux::demux_mut(packet.as_mut()) {
             DemuxedMut::Rtp(mut rtp) => {
@@ -367,6 +437,7 @@ pub(crate) async fn runner(
         udp_socket,
         dave_session,
         dave_protocol_version,
+        video: HashMap::new(),
     };
 
     state.run(&mut interconnect).await;

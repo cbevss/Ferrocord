@@ -72,7 +72,17 @@ name) to try a theme for one run without changing your saved choice.
   spoilers, quotes, timestamps, embeds, attachments, reactions, Twemoji,
   custom emoji, "(edited)", typing indicator.
 - Hover bar on messages, right-click menus for messages, users, servers,
-  channels and images, profile popouts, image viewer, emoji picker.
+  channels, threads and images, profile popouts, image viewer.
+- Threads: listed under their channel, opened beside the chat or on their
+  own, with a Threads browser and a New Thread form. Forums: posts in list or
+  gallery view, tags, sorting, search and New Post.
+- Pinned messages, the Inbox (For You, Unreads, Mentions), per-channel and
+  per-server notification settings, marking messages unread, jumping to a
+  message from a reply or a result.
+- Message search with a results panel, and one picker for GIFs, stickers and
+  emoji above the message box.
+- Creating or joining a server, inviting people, creating and deleting
+  channels, editing, closing, locking and deleting threads.
 - Settings screen laid out like Discord's: My Account, Devices, Friend
   Invites, Appearance, Chat, Voice & Audio, Notifications, Plugins, About.
 - Slash commands from bots and apps, with option autocomplete; bot buttons,
@@ -130,18 +140,65 @@ listed:
 - `api.github.com` and `github.com`: checking for and downloading updates,
   every few hours, only in an installed copy with **Update automatically**
   on (Settings → About).
-- `translate.googleapis.com`: when you use **Translate** on a message.
+- `translate.googleapis.com`: when you use **Translate** on a message, and for
+  every message you send while the plugin's **Auto Translate** is on.
 - `sponsor.ajay.app`: YouTube embed titles, only if **DeArrow** is on.
 - Google Lens, Bing, Yandex, TinEye: only when you pick that engine under
   **Reverse Image Search** on an image.
 
 ## Not built yet
 
-Camera video, watching streams, DM calls, threads and forums, message search, the GIF and sticker
-pickers, pinned messages, the mentions inbox, marking messages unread,
-per-channel notification settings, creating or joining servers, and server
-management screens. Where these would appear, the app says so instead of
-pretending to work.
+Video is new and has never been tried on a real call: turning on your
+camera, seeing other people's cameras, and watching a Go Live stream (click
+the LIVE badge of someone in your voice channel), including its sound.
+If voice stops connecting, turn off "Video in calls" in Settings > Voice &
+Video. Animated (Lottie) stickers are drawn by Ferrocord itself, so effects it
+doesn't know yet may be missing from some stickers.
+
+Voice also has, all untested on a real call: a right-click menu on people in
+a voice channel (your own volume and mute for them; server mute, server
+deafen, move and disconnect if you have the permission; on stage channels
+request to speak, speak, invite to speak and move to audience), a soundboard
+(send the server's and Discord's sounds, and hear sounds others play), and
+bitrate and user limit in a voice channel's Edit Channel window. Not built:
+echo cancellation, voice channel status text, the connection details (ping)
+window, activities, and choosing a voice region.
+
+Screen share uses the quality your account includes: 720p 30 without Nitro,
+1080p 60 with Nitro. There is no way to get Nitro quality without Nitro.
+
+User Settings has My Account, Profiles (display name, pronouns, About Me),
+Authorized Apps, Devices, Connections, Friend Invites, Appearance,
+Privacy & Safety and Activity Privacy (the settings Discord still accepts the
+old way: message filter, DMs from server members, friend requests, activity
+sharing), Accessibility, Voice & Video (noise suppression, off by default, and
+push-to-talk on a key picked from a list),
+Chat, Notifications, Keybinds (mute, deafen, back, forward and settings can be
+re-bound), Registered Games (add a program yourself and your status shows
+"Playing" while it runs; nothing is detected automatically), Streamer Mode and
+Advanced. Not built: the family centre, data requests, other languages, automatic game
+detection, the in-game overlay, and anything to do with payment, which
+stays on discord.com.
+
+BetterDiscord: a theme file's colours can be imported (Settings > Appearance).
+BetterDiscord plugins, and themes that restyle Discord's web page, cannot run
+in Ferrocord because it is not a web page.
+
+Server Settings shows Overview (name and description can be changed), Roles
+(create, edit, delete, move up and down), Emoji (upload, rename, delete), Stickers,
+Invites (revoke), Bans (unban), Members (first 100; search, give roles, time
+out for an hour, kick, ban) and Audit Log (last 50 changes). Right-click a
+channel > Edit Permissions sets a role's allow/deny overrides for it (roles
+and members, added by username). Stickers can be uploaded (PNG, APNG or GIF). Events can be viewed,
+marked Interested, created, edited and cancelled. Right-click a server >
+Edit Server Nickname changes your name there. Your avatar can be changed in
+Settings > Profiles, and your banner too if the account has Nitro. DM calls are voice only.
+
+The newer screens (threads, forums, pins, inbox, search, the GIF and sticker
+picker, the server and channel menus, server and channel settings, events, DM
+calls, video, the new settings pages, roles, emoji, members, audit log,
+channel permissions) have so far only been checked with the
+built-in demo data (`ferrocord --demo`), not against a real account.
 
 ## Files
 

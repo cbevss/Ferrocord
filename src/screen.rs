@@ -7,6 +7,7 @@
 //!
 //! Quality is capped at what Discord allows without Nitro: 720p, 30 fps.
 
+use crate::video::Quality;
 use crate::voice::{Emit, VoiceEvent};
 use openh264::OpenH264API;
 use openh264::encoder::{
@@ -22,17 +23,40 @@ use std::time::{Duration, Instant};
 
 pub const MAX_W: u32 = 1280;
 pub const MAX_H: u32 = 720;
-pub const FPS: u32 = 30;
-pub const BITRATE: u32 = 2_500_000;
-/// A keyframe every 2 s so viewers who join mid-stream get a picture quickly.
-const KEYFRAME_EVERY: u32 = FPS * 2;
+
+/// Something that hands out BGRA pictures of a fixed size: the screen or a camera.
+pub trait Source {
+    fn size(&self) -> (u32, u32);
+    fn grab(&mut self) -> Result<&[u8], String>;
+}
+
+/// Makes the source on the capture thread, for the size limit it is given.
+pub type MakeSource = Box<dyn FnOnce(Quality) -> Result<Box<dyn Source>, String> + Send>;
+
+/// The whole primary screen.
+pub fn screen_source() -> MakeSource {
+    Box::new(|q| Ok(Box::new(Capturer::new(q.w, q.h)?) as Box<dyn Source>))
+}
+
+impl Source for Capturer {
+    fn size(&self) -> (u32, u32) {
+        (self.w, self.h)
+    }
+    fn grab(&mut self) -> Result<&[u8], String> {
+        Ok(Capturer::grab(self))
+    }
+}
 
 /// Output size: the screen scaled to fit 1280x720, keeping its shape, even dimensions.
 pub fn fit(sw: u32, sh: u32) -> (u32, u32) {
+    fit_in(sw, sh, MAX_W, MAX_H)
+}
+
+pub fn fit_in(sw: u32, sh: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if sw == 0 || sh == 0 {
-        return (MAX_W, MAX_H);
+        return (max_w, max_h);
     }
-    let scale = (MAX_W as f64 / sw as f64).min(MAX_H as f64 / sh as f64).min(1.0);
+    let scale = (max_w as f64 / sw as f64).min(max_h as f64 / sh as f64).min(1.0);
     let w = ((sw as f64 * scale) as u32).max(2) & !1;
     let h = ((sh as f64 * scale) as u32).max(2) & !1;
     (w, h)
@@ -61,30 +85,44 @@ impl Drop for StreamHandle {
 /// Start capturing and sending. Waits for the stream connection to hand over
 /// its `VideoSender` through `slot` (and picks up a new one after a reconnect).
 pub fn start(slot: Arc<Mutex<Option<VideoSender>>>, emit: Emit) -> StreamHandle {
+    start_with(slot, emit, screen_source(), crate::video::my_quality(), true)
+}
+
+/// `screen`: a Go Live stream (true) or a camera (false).
+pub fn start_with(slot: Arc<Mutex<Option<VideoSender>>>, emit: Emit, make: MakeSource, quality: Quality, screen: bool) -> StreamHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let stop2 = stop.clone();
     let thread = std::thread::Builder::new()
-        .name("ferrocord-golive".into())
+        .name(if screen { "ferrocord-golive" } else { "ferrocord-camera" }.into())
         .spawn(move || {
-            if let Err(e) = run(slot, &stop2) {
-                emit(VoiceEvent::Notice(format!("Screen share stopped: {e}")));
-                emit(VoiceEvent::Streaming(false));
+            if let Err(e) = run(slot, &stop2, make, quality, screen) {
+                if screen {
+                    emit(VoiceEvent::Notice(format!("Screen share stopped: {e}")));
+                    emit(VoiceEvent::Streaming(false));
+                } else {
+                    emit(VoiceEvent::Notice(format!("Camera stopped: {e}")));
+                    emit(VoiceEvent::Camera(false));
+                }
             }
         })
         .ok();
     StreamHandle { stop, thread }
 }
 
-fn run(slot: Arc<Mutex<Option<VideoSender>>>, stop: &AtomicBool) -> Result<(), String> {
-    let mut cap = Capturer::new()?;
-    let (w, h) = (cap.w, cap.h);
+fn run(slot: Arc<Mutex<Option<VideoSender>>>, stop: &AtomicBool, make: MakeSource, quality: Quality, screen: bool) -> Result<(), String> {
+    let mut cap = make(quality)?;
+    let (w, h) = cap.size();
+    #[allow(non_snake_case)]
+    let (FPS, BITRATE) = (quality.fps, quality.bitrate);
+    #[allow(non_snake_case)]
+    let KEYFRAME_EVERY = FPS * 2;
     let config = EncoderConfig::new()
         .bitrate(BitRate::from_bps(BITRATE))
         .max_frame_rate(FrameRate::from_hz(FPS as f32))
-        .usage_type(UsageType::ScreenContentRealTime)
+        .usage_type(if screen { UsageType::ScreenContentRealTime } else { UsageType::CameraVideoRealTime })
         .rate_control_mode(RateControlMode::Bitrate)
         .profile(Profile::Baseline)
-        .level(Level::Level_3_1)
+        .level(if h > 720 { Level::Level_4_2 } else { Level::Level_3_1 })
         .complexity(Complexity::Low)
         .intra_frame_period(IntraFramePeriod::from_num_frames(KEYFRAME_EVERY));
     let mut encoder =
@@ -112,7 +150,7 @@ fn run(slot: Arc<Mutex<Option<VideoSender>>>, stop: &AtomicBool) -> Result<(), S
             continue;
         };
 
-        let bgra = cap.grab();
+        let bgra = cap.grab()?;
         yuv.read_bgra8(BgraSliceU8::new(bgra, (w as usize, h as usize)));
         match encoder.encode(&yuv) {
             Ok(bits) => {
@@ -173,11 +211,11 @@ mod gdi {
     unsafe impl Send for Capturer {}
 
     impl Capturer {
-        pub fn new() -> Result<Self, String> {
+        pub fn new(max_w: u32, max_h: u32) -> Result<Self, String> {
             unsafe {
                 let sw = GetSystemMetrics(SM_CXSCREEN);
                 let sh = GetSystemMetrics(SM_CYSCREEN);
-                let (w, h) = super::fit(sw.max(0) as u32, sh.max(0) as u32);
+                let (w, h) = super::fit_in(sw.max(0) as u32, sh.max(0) as u32, max_w, max_h);
                 let screen = GetDC(null_mut());
                 if screen.is_null() {
                     return Err("couldn't open the screen".into());
@@ -258,7 +296,7 @@ struct Capturer {
 
 #[cfg(not(windows))]
 impl Capturer {
-    fn new() -> Result<Self, String> {
+    fn new(_: u32, _: u32) -> Result<Self, String> {
         Err("screen sharing is only available on Windows for now".into())
     }
     fn grab(&mut self) -> &[u8] {

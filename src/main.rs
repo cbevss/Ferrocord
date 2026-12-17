@@ -2,8 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod camera;
+mod games;
 mod commands;
 mod demo;
+mod lottie;
 mod model;
 mod passkey;
 mod plugins;
@@ -12,6 +15,7 @@ mod settings;
 mod theme;
 mod ui;
 mod update;
+mod video;
 mod voice;
 
 /// Pick the TLS crypto provider. Two are compiled in (ring through songbird's

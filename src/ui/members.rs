@@ -8,14 +8,14 @@ use crate::model::*;
 use crate::theme::p;
 use eframe::egui::{self, Align2, Color32, CursorIcon, Id, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
-pub const MEMBERS_W: f32 = 240.0;
+pub const MEMBERS_W: f32 = 264.0;
 pub const PROFILE_W: f32 = 340.0;
 
 fn group_header(ui: &mut Ui, text: &str) {
     let pal = p();
-    ui.add_space(20.0);
+    ui.add_space(24.0);
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
-    text_fit(ui.painter(), pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, &text.to_uppercase(), fm(12.0), pal.channel, r.width() - 24.0);
+    text_fit(ui.painter(), pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, text, fm(14.0), pal.channel, r.width() - 24.0);
     ui.add_space(4.0);
 }
 
@@ -36,18 +36,18 @@ fn member_row(
     let r = Rect::from_min_max(pos2(row.left() + 8.0, row.top() + 1.0), pos2(row.right() - 8.0, row.bottom() - 1.0));
     let resp = ui.interact(r, Id::new(("member", &user.id, guild.map(|g| g.id.as_str()))), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(r, 4.0, pal.hover);
+        ui.painter().rect_filled(r, 8.0, pal.hover);
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
     let offline = presence.status == "offline";
-    let fade = |col: Color32| if offline && !resp.hovered() { col.gamma_multiply(0.35) } else { col };
+    let fade = |col: Color32| if offline && !resp.hovered() { col.gamma_multiply(0.3) } else { col };
     let ar = Rect::from_center_size(pos2(r.left() + 24.0, r.center().y), Vec2::splat(32.0));
     let ring = if resp.hovered() { pal.hover } else { pal.sidebar };
     let st = if offline { None } else { Some((presence.status.as_str(), presence.mobile && !presence.desktop)) };
     if ui.is_rect_visible(ar) {
         paint_image(ui, ar, 16.0, Some(&user.avatar_url_sized(64, c.on("AlwaysAnimate") || resp.hovered())), user.display_name(), pal.selected);
         if offline && !resp.hovered() {
-            ui.painter().circle_filled(ar.center(), 16.5, pal.sidebar.gamma_multiply(0.6));
+            ui.painter().circle_filled(ar.center(), 16.5, pal.sidebar.gamma_multiply(0.7));
         }
         if let Some((s, mobile)) = st {
             status_dot(ui.painter(), ar.right_bottom() - vec2(5.0, 5.0), 5.0, s, ring, c.on("ColorSighted"), mobile);
@@ -195,8 +195,8 @@ pub fn friends(ui: &mut Ui, rect: Rect, c: &Client, acts: &mut Vec<Action>) {
     let pal = p();
     ui.painter().rect_filled(rect, 0.0, pal.chat);
     // Header with tabs
-    let header = Rect::from_min_size(rect.min, vec2(rect.width(), 48.0));
-    ui.painter().line_segment([header.left_bottom(), header.right_bottom()], Stroke::new(1.0, Color32::from_black_alpha(if pal.light { 25 } else { 70 })));
+    let header = Rect::from_min_size(rect.min, vec2(rect.width(), super::chat::HEADER_H));
+    ui.painter().line_segment([header.left_bottom(), header.right_bottom()], Stroke::new(1.0, pal.border));
     let cy = header.center().y;
     icons::paint(ui.painter(), Rect::from_center_size(pos2(header.left() + 28.0, cy), Vec2::splat(24.0)), Icon::People, pal.muted);
     let mut x = header.left() + 48.0;
@@ -294,7 +294,7 @@ pub fn friends(ui: &mut Ui, rect: Rect, c: &Client, acts: &mut Vec<Action>) {
         FriendsTab::Blocked => "Blocked",
         FriendsTab::Add => "",
     };
-    ui.label(RichText::new(format!("{} — {}", label.to_uppercase(), list.len())).font(fm(12.0)).color(pal.secondary));
+    ui.label(RichText::new(format!("{} — {}", label, list.len())).font(fm(14.0)).color(pal.header));
     ui.add_space(8.0);
     if list.is_empty() {
         ui.add_space(80.0);

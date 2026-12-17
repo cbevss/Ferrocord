@@ -1,9 +1,9 @@
-//! Colour themes. "Dark" mirrors Discord's own dark layout colours; the rest are
-//! Ferrocord originals. Users can also edit any theme and save their own.
+//! Colour themes. Light, Ash, Dark and Onyx use Discord's own colours; the rest
+//! are Ferrocord originals. Users can also edit any theme and save their own.
 
 use eframe::egui::{self, Color32, Stroke};
 use serde::{Deserialize, Serialize};
-use std::sync::RwLock;
+use std::sync::{LazyLock, RwLock};
 
 pub type Rgb = [u8; 3];
 
@@ -59,6 +59,40 @@ pub struct Theme {
     pub window_dots: bool,
 }
 
+/// The colour tokens each Discord theme is made of.
+struct DiscordColours {
+    name: &'static str,
+    light: bool,
+    /// Server list, channel list, title bar.
+    lowest: u32,
+    /// Chat.
+    lower: u32,
+    /// Account panel.
+    low: u32,
+    /// Menus, popouts, cards.
+    surface: u32,
+    input: u32,
+    text: u32,
+    strong: u32,
+    subtle: u32,
+    muted: u32,
+    channel: u32,
+    link: u32,
+    mention: u32,
+    /// How strong borders and the selected row are drawn.
+    border: f32,
+    selected: f32,
+}
+
+const fn hex(c: u32) -> Rgb {
+    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+}
+
+/// `over` drawn on `base` at `alpha` (0-1).
+fn blend(base: Rgb, over: Rgb, alpha: f32) -> Rgb {
+    std::array::from_fn(|i| (base[i] as f32 + (over[i] as f32 - base[i] as f32) * alpha).round() as u8)
+}
+
 impl Default for Theme {
     fn default() -> Self {
         Theme::dark()
@@ -66,78 +100,134 @@ impl Default for Theme {
 }
 
 impl Theme {
-    /// Discord-style dark.
+    /// Discord's "Dark" theme (the default).
     pub fn dark() -> Theme {
-        Theme {
-            name: "Dark".into(),
+        Theme::discord(&DiscordColours {
+            name: "Dark",
             light: false,
-            rail: [30, 31, 34],
-            sidebar: [43, 45, 49],
-            account: [35, 36, 40],
-            chat: [49, 51, 56],
-            input: [56, 58, 64],
-            hover: [53, 55, 60],
-            selected: [64, 66, 73],
-            message_hover: [46, 48, 53],
-            floating: [17, 18, 20],
-            text: [219, 222, 225],
-            header: [242, 243, 245],
-            secondary: [181, 186, 193],
-            muted: [148, 155, 164],
-            channel: [128, 132, 142],
-            accent: [88, 101, 242],
-            link: [0, 168, 252],
-            divider: [63, 65, 71],
-            code_bg: [43, 45, 49],
-            mention_row: [68, 62, 48],
-            mention_bar: [240, 178, 50],
-            mention_pill: [60, 66, 112],
-            mention_text: [201, 205, 251],
-            green: [35, 165, 90],
-            yellow: [240, 178, 50],
-            red: [242, 63, 67],
-            grey: [128, 132, 142],
-            panels: false,
-            window: [30, 31, 34],
-            border: [63, 65, 71],
-            window_dots: false,
-        }
+            lowest: 0x121214,
+            lower: 0x1a1a1e,
+            low: 0x202024,
+            surface: 0x242429,
+            input: 0x222327,
+            text: 0xefeff1,
+            strong: 0xfbfbfb,
+            subtle: 0xabacb2,
+            muted: 0x96979e,
+            channel: 0x81828a,
+            link: 0x4d96ee,
+            mention: 0xa9bbff,
+            border: 0.122,
+            selected: 0.200,
+        })
     }
 
-    /// Discord-style light.
+    /// Discord's "Ash" theme (the older, greyer dark).
+    pub fn ash() -> Theme {
+        Theme::discord(&DiscordColours {
+            name: "Ash",
+            light: false,
+            lowest: 0x2c2d32,
+            lower: 0x323339,
+            low: 0x36373e,
+            surface: 0x393a41,
+            input: 0x393a41,
+            text: 0xf3f3f4,
+            strong: 0xffffff,
+            subtle: 0xc5c6ca,
+            muted: 0xabacb2,
+            channel: 0x999aa1,
+            link: 0x76aff6,
+            mention: 0xcdd7ff,
+            border: 0.122,
+            selected: 0.200,
+        })
+    }
+
+    /// Discord's "Onyx" theme (black).
+    pub fn onyx() -> Theme {
+        Theme::discord(&DiscordColours {
+            name: "Onyx",
+            light: false,
+            lowest: 0x000000,
+            lower: 0x000000,
+            low: 0x000000,
+            surface: 0x0a0a0c,
+            input: 0x101013,
+            text: 0xd4d5d8,
+            strong: 0xdcdcdf,
+            subtle: 0x96979e,
+            muted: 0x81828a,
+            channel: 0x7a7b83,
+            link: 0x2781e7,
+            mention: 0x8ca0fd,
+            border: 0.200,
+            selected: 0.239,
+        })
+    }
+
+    /// Discord's "Light" theme.
     pub fn light() -> Theme {
-        Theme {
-            name: "Light".into(),
+        Theme::discord(&DiscordColours {
+            name: "Light",
             light: true,
-            rail: [227, 229, 232],
-            sidebar: [242, 243, 245],
-            account: [235, 237, 239],
-            chat: [255, 255, 255],
-            input: [235, 237, 239],
-            hover: [230, 232, 235],
-            selected: [212, 215, 220],
-            message_hover: [246, 246, 247],
-            floating: [255, 255, 255],
-            text: [49, 51, 56],
-            header: [6, 6, 7],
-            secondary: [78, 80, 88],
-            muted: [92, 94, 102],
-            channel: [92, 94, 102],
-            accent: [88, 101, 242],
-            link: [0, 103, 224],
-            divider: [225, 226, 228],
-            code_bg: [242, 243, 245],
-            mention_row: [252, 245, 230],
-            mention_bar: [240, 178, 50],
-            mention_pill: [222, 224, 252],
-            mention_text: [80, 92, 220],
-            green: [35, 165, 90],
-            yellow: [240, 178, 50],
-            red: [218, 55, 60],
-            grey: [128, 132, 142],
+            lowest: 0xf3f3f4,
+            lower: 0xfbfbfb,
+            low: 0xfbfbfb,
+            surface: 0xffffff,
+            input: 0xffffff,
+            text: 0x2e2e34,
+            strong: 0x28282d,
+            subtle: 0x595a63,
+            muted: 0x6c6d76,
+            channel: 0x666770,
+            link: 0x006dd4,
+            mention: 0x2e3c88,
+            border: 0.278,
+            selected: 0.239,
+        })
+    }
+
+    /// Build a theme from Discord's own colour tokens. Discord draws hover,
+    /// selection and border colours as see-through greys; they're blended here
+    /// onto the background they sit on.
+    fn discord(d: &DiscordColours) -> Theme {
+        const GREY: Rgb = [0x97, 0x97, 0x9f];
+        const BLURPLE: Rgb = [0x58, 0x65, 0xf2];
+        const AMBER: Rgb = [0xf8, 0xa3, 0x00];
+        let (lowest, lower) = (hex(d.lowest), hex(d.lower));
+        Theme {
+            name: d.name.into(),
+            light: d.light,
+            rail: lowest,
+            sidebar: lowest,
+            account: hex(d.low),
+            chat: lower,
+            input: hex(d.input),
+            hover: blend(lowest, GREY, 0.122),
+            selected: blend(lowest, GREY, d.selected),
+            message_hover: blend(lower, GREY, 0.122),
+            floating: hex(d.surface),
+            text: hex(d.text),
+            header: hex(d.strong),
+            secondary: hex(d.subtle),
+            muted: hex(d.muted),
+            channel: hex(d.channel),
+            accent: BLURPLE,
+            link: hex(d.link),
+            divider: blend(lower, GREY, d.border),
+            code_bg: blend(lower, BLURPLE, 0.078),
+            mention_row: blend(lower, AMBER, 0.078),
+            mention_bar: [0xf0, 0xb2, 0x32],
+            mention_pill: blend(lower, BLURPLE, 0.239),
+            mention_text: hex(d.mention),
+            green: [0x23, 0xa5, 0x5a],
+            yellow: [0xf0, 0xb2, 0x32],
+            red: [0xd2, 0x2d, 0x39],
+            grey: [0x81, 0x82, 0x8a],
             panels: false,
-            window: [227, 229, 232],
-            border: [216, 218, 222],
+            window: lowest,
+            border: blend(lowest, GREY, d.border),
             window_dots: false,
         }
     }
@@ -390,8 +480,10 @@ impl Theme {
 
     pub fn presets() -> Vec<Theme> {
         vec![
-            Theme::dark(),
             Theme::light(),
+            Theme::ash(),
+            Theme::dark(),
+            Theme::onyx(),
             Theme::nightfall(),
             Theme::midnight_ink(),
             Theme::ember(),
@@ -445,40 +537,10 @@ const fn rgb(c: Rgb) -> Color32 {
 }
 
 impl Palette {
-    pub const fn from_theme_const(t: &ThemeConst) -> Palette {
-        Palette {
-            light: false,
-            rail: rgb(t.0),
-            sidebar: rgb(t.1),
-            account: rgb(t.2),
-            chat: rgb(t.3),
-            input: rgb(t.4),
-            hover: rgb(t.5),
-            selected: rgb(t.6),
-            message_hover: rgb(t.7),
-            floating: rgb(t.8),
-            text: rgb(t.9),
-            header: rgb(t.10),
-            secondary: rgb(t.11),
-            muted: rgb(t.12),
-            channel: rgb(t.13),
-            accent: rgb(t.14),
-            link: rgb(t.15),
-            divider: rgb(t.16),
-            code_bg: rgb(t.17),
-            mention_row: rgb(t.18),
-            mention_bar: rgb(t.19),
-            mention_pill: rgb(t.20),
-            mention_text: rgb(t.21),
-            green: rgb(t.22),
-            yellow: rgb(t.23),
-            red: rgb(t.24),
-            grey: rgb(t.25),
-            panels: false,
-            window: rgb(t.0),
-            border: rgb(t.16),
-            window_dots: false,
-        }
+    /// Empty server tiles: a step lighter than the server list when the list
+    /// and the sidebar share one colour, as in Discord's themes.
+    pub fn tile(&self) -> Color32 {
+        if self.rail == self.sidebar { self.hover } else { self.sidebar }
     }
 
     pub fn from_theme(t: &Theme) -> Palette {
@@ -519,21 +581,7 @@ impl Palette {
     }
 }
 
-/// Tuple form of the dark theme so the global palette can start const.
-pub type ThemeConst = (
-    Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb,
-    Rgb, Rgb, Rgb, Rgb, Rgb, Rgb, Rgb,
-);
-
-const DARK_CONST: ThemeConst = (
-    [30, 31, 34], [43, 45, 49], [35, 36, 40], [49, 51, 56], [56, 58, 64], [53, 55, 60], [64, 66, 73],
-    [46, 48, 53], [17, 18, 20], [219, 222, 225], [242, 243, 245], [181, 186, 193], [148, 155, 164],
-    [128, 132, 142], [88, 101, 242], [0, 168, 252], [63, 65, 71], [43, 45, 49], [68, 62, 48],
-    [240, 178, 50], [60, 66, 112], [201, 205, 251], [35, 165, 90], [240, 178, 50], [242, 63, 67],
-    [128, 132, 142],
-);
-
-static PALETTE: RwLock<Palette> = RwLock::new(Palette::from_theme_const(&DARK_CONST));
+static PALETTE: LazyLock<RwLock<Palette>> = LazyLock::new(|| RwLock::new(Palette::from_theme(&Theme::dark())));
 
 /// The active colours.
 pub fn p() -> Palette {
@@ -575,4 +623,141 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
     v.menu_corner_radius = 4.into();
     v.window_corner_radius = 8.into();
     ctx.set_visuals(v);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_matches_discord() {
+        let t = Theme::dark();
+        assert_eq!(t.rail, [0x12, 0x12, 0x14]);
+        assert_eq!(t.chat, [0x1a, 0x1a, 0x1e]);
+        assert_eq!(t.account, [0x20, 0x20, 0x24]);
+        // #97979f at 12.2% over #121214
+        assert_eq!(t.hover, [34, 34, 37]);
+    }
+
+    #[test]
+    fn preset_names_are_unique() {
+        let names: Vec<String> = Theme::presets().into_iter().map(|t| t.name).collect();
+        let set: std::collections::HashSet<&String> = names.iter().collect();
+        assert_eq!(set.len(), names.len());
+        assert!(names.contains(&"Dark".to_owned()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BetterDiscord themes
+// ---------------------------------------------------------------------------
+
+/// Read one CSS colour: `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb()`/`rgba()`, or
+/// bare `r, g, b`. Anything that depends on other variables is `None`.
+pub fn css_colour(value: &str) -> Option<Rgb> {
+    let v = value.trim().trim_end_matches("!important").trim();
+    if let Some(hex) = v.strip_prefix('#') {
+        let d: Option<Vec<u8>> = hex.chars().map(|c| c.to_digit(16).map(|n| n as u8)).collect();
+        let d = d?;
+        return match d.len() {
+            3 | 4 => Some([d[0] * 17, d[1] * 17, d[2] * 17]),
+            6 | 8 => Some([d[0] * 16 + d[1], d[2] * 16 + d[3], d[4] * 16 + d[5]]),
+            _ => None,
+        };
+    }
+    let inner = match v.strip_prefix("rgba(").or_else(|| v.strip_prefix("rgb(")) {
+        Some(rest) => rest.strip_suffix(')')?,
+        None => v,
+    };
+    let parts: Vec<&str> = inner.split([',', ' ', '/']).filter(|s| !s.is_empty()).collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let n = |s: &str| s.parse::<f32>().ok().filter(|x| (0.0..=255.0).contains(x)).map(|x| x.round() as u8);
+    Some([n(parts[0])?, n(parts[1])?, n(parts[2])?])
+}
+
+/// Make a Ferrocord theme from a BetterDiscord `.theme.css` file by reading
+/// the colour variables it sets. Colours it doesn't set stay as in `base`.
+/// Returns the theme and how many colours were taken, or `None` if the file
+/// sets none we understand (many themes only restyle Discord's own web page).
+pub fn from_betterdiscord(css: &str, base: &Theme) -> Option<(Theme, usize)> {
+    let mut t = base.clone();
+    let name = css
+        .lines()
+        .find_map(|l| l.trim().trim_start_matches(['*', '/', ' ']).strip_prefix("@name"))
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Imported theme".to_owned());
+    t.name = name;
+    let mut taken = std::collections::HashSet::new();
+    for decl in css.split([';', '{', '}']) {
+        let Some((key, value)) = decl.split_once(':') else { continue };
+        let key = key.trim();
+        // Later mentions of a variable (light-mode blocks and so on) don't override the first.
+        let Some(colour) = css_colour(value) else { continue };
+        let slot: &mut Rgb = match key {
+            "--background-primary" => &mut t.chat,
+            "--background-secondary" => &mut t.sidebar,
+            "--background-secondary-alt" => &mut t.account,
+            "--background-tertiary" => &mut t.rail,
+            "--background-floating" => &mut t.floating,
+            "--channeltextarea-background" => &mut t.input,
+            "--background-modifier-hover" => &mut t.hover,
+            "--background-modifier-selected" => &mut t.selected,
+            "--background-message-hover" => &mut t.message_hover,
+            "--text-normal" => &mut t.text,
+            "--header-primary" => &mut t.header,
+            "--header-secondary" => &mut t.secondary,
+            "--text-muted" => &mut t.muted,
+            "--channels-default" => &mut t.channel,
+            "--text-link" => &mut t.link,
+            "--brand-experiment" | "--brand-500" | "--accentcolor" | "--accent-color" => &mut t.accent,
+            _ => continue,
+        };
+        if taken.insert(key.to_owned()) {
+            *slot = colour;
+        }
+    }
+    if taken.is_empty() {
+        return None;
+    }
+    let lum = |c: Rgb| 0.299 * c[0] as f32 + 0.587 * c[1] as f32 + 0.114 * c[2] as f32;
+    t.light = lum(t.chat) > 140.0;
+    Some((t, taken.len()))
+}
+
+#[cfg(test)]
+mod betterdiscord_tests {
+    use super::*;
+
+    #[test]
+    fn colours_in_every_spelling() {
+        assert_eq!(css_colour("#fff"), Some([255, 255, 255]));
+        assert_eq!(css_colour(" #1e1f22 "), Some([30, 31, 34]));
+        assert_eq!(css_colour("#1e1f22cc"), Some([30, 31, 34]));
+        assert_eq!(css_colour("rgb(10, 20, 30)"), Some([10, 20, 30]));
+        assert_eq!(css_colour("rgba(10 20 30 / 0.5)"), Some([10, 20, 30]));
+        assert_eq!(css_colour("88, 101, 242"), Some([88, 101, 242]));
+        assert_eq!(css_colour("var(--other)"), None);
+        assert_eq!(css_colour("hsl(calc(var(--h) * 1), 10%, 20%)"), None);
+    }
+
+    #[test]
+    fn a_theme_file_becomes_a_theme() {
+        let css = "/**\n * @name Midnight Test\n * @author someone\n */\n.theme-dark {\n  --background-primary: #101014;\n  --background-secondary: rgb(20, 20, 26);\n  --text-normal: #ddd;\n  --brand-experiment: #ff8800;\n  --background-primary: #ffffff;\n  --unknown-thing: #123456;\n}";
+        let (t, n) = from_betterdiscord(css, &Theme::dark()).unwrap();
+        assert_eq!(t.name, "Midnight Test");
+        assert_eq!(n, 4);
+        assert_eq!(t.chat, [16, 16, 20]);
+        assert_eq!(t.sidebar, [20, 20, 26]);
+        assert_eq!(t.accent, [255, 136, 0]);
+        assert!(!t.light);
+        assert_eq!(t.muted, Theme::dark().muted);
+    }
+
+    #[test]
+    fn a_file_with_no_colours_is_refused() {
+        assert!(from_betterdiscord(".chat { display: none; }", &Theme::dark()).is_none());
+    }
 }

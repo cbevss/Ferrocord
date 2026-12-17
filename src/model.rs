@@ -50,6 +50,21 @@ pub const PERMISSIONS: &[(u64, &str)] = &[
 ];
 const ADMINISTRATOR: u64 = 1 << 3;
 pub const VIEW_CHANNEL: u64 = 1 << 10;
+pub const CREATE_INVITE: u64 = 1;
+pub const KICK_MEMBERS: u64 = 1 << 1;
+pub const BAN_MEMBERS: u64 = 1 << 2;
+pub const MANAGE_CHANNELS: u64 = 1 << 4;
+pub const MANAGE_GUILD: u64 = 1 << 5;
+pub const SEND_MESSAGES: u64 = 1 << 11;
+pub const MANAGE_MESSAGES: u64 = 1 << 13;
+pub const READ_HISTORY: u64 = 1 << 16;
+pub const MANAGE_ROLES: u64 = 1 << 28;
+pub const MANAGE_EXPRESSIONS: u64 = 1 << 30;
+pub const MANAGE_THREADS: u64 = 1 << 34;
+pub const CREATE_PUBLIC_THREADS: u64 = 1 << 35;
+pub const CREATE_PRIVATE_THREADS: u64 = 1 << 36;
+pub const SEND_IN_THREADS: u64 = 1 << 38;
+pub const PIN_MESSAGES: u64 = 1 << 51;
 const ALL_PERMS: u64 = u64::MAX;
 
 // Channel types.
@@ -59,8 +74,22 @@ pub const CH_VOICE: u8 = 2;
 pub const CH_GROUP_DM: u8 = 3;
 pub const CH_CATEGORY: u8 = 4;
 pub const CH_ANNOUNCEMENT: u8 = 5;
+pub const CH_ANNOUNCEMENT_THREAD: u8 = 10;
+pub const CH_THREAD: u8 = 11;
+pub const CH_PRIVATE_THREAD: u8 = 12;
 pub const CH_STAGE: u8 = 13;
 pub const CH_FORUM: u8 = 15;
+pub const CH_MEDIA: u8 = 16;
+
+/// Channel flag: a pinned forum post.
+pub const CH_FLAG_PINNED: u64 = 1 << 1;
+/// Channel flag: posts in this forum need a tag.
+pub const CH_FLAG_REQUIRE_TAG: u64 = 1 << 4;
+
+/// What you get notified about in a thread (thread member flags).
+pub const THREAD_ALL_MESSAGES: u64 = 1 << 1;
+pub const THREAD_ONLY_MENTIONS: u64 = 1 << 2;
+pub const THREAD_NO_MESSAGES: u64 = 1 << 3;
 
 // Message flags.
 pub const FLAG_SUPPRESS_EMBEDS: u64 = 1 << 2;
@@ -68,6 +97,7 @@ pub const FLAG_SILENT: u64 = 1 << 12;
 pub const FLAG_VOICE_MESSAGE: u64 = 1 << 13;
 pub const FLAG_EPHEMERAL: u64 = 1 << 6;
 pub const FLAG_LOADING: u64 = 1 << 7;
+pub const FLAG_HAS_THREAD: u64 = 1 << 5;
 pub const FLAG_COMPONENTS_V2: u64 = 1 << 15;
 
 pub fn str_of(v: &Value, key: &str) -> Option<String> {
@@ -105,6 +135,8 @@ pub struct User {
     pub global_name: Option<String>,
     pub avatar: Option<String>,
     pub bot: bool,
+    /// 0 none, 1 Nitro Classic, 2 Nitro, 3 Nitro Basic. Only known for yourself.
+    pub premium_type: u8,
 }
 
 impl User {
@@ -115,6 +147,7 @@ impl User {
             global_name: str_of(v, "global_name").filter(|n| !n.is_empty()),
             avatar: str_of(v, "avatar"),
             bot: v["bot"].as_bool().unwrap_or(false),
+            premium_type: v["premium_type"].as_u64().unwrap_or(0) as u8,
         })
     }
 
@@ -146,6 +179,54 @@ pub struct Overwrite {
     pub deny: u64,
 }
 
+/// The thread-only part of a channel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadMeta {
+    pub archived: bool,
+    pub locked: bool,
+    /// Minutes without messages before it closes itself.
+    pub auto_archive: u32,
+    pub archived_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ForumTag {
+    pub id: String,
+    pub name: String,
+    /// Only moderators may add it.
+    pub moderated: bool,
+    pub emoji: Option<ReactionEmoji>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sticker {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// 1 PNG, 2 APNG, 3 Lottie, 4 GIF.
+    pub format: u8,
+}
+
+impl Sticker {
+    pub fn from_json(v: &Value) -> Option<Sticker> {
+        Some(Sticker {
+            id: str_of(v, "id")?,
+            name: str_of(v, "name").unwrap_or_default(),
+            description: str_of(v, "description").unwrap_or_default(),
+            format: v["format_type"].as_u64().unwrap_or(1) as u8,
+        })
+    }
+
+    /// `None` for vector (Lottie) stickers, which have no picture to download.
+    pub fn url(&self, size: u32) -> Option<String> {
+        match self.format {
+            3 => None,
+            4 => Some(format!("https://media.discordapp.net/stickers/{}.gif?size={size}", self.id)),
+            _ => Some(format!("https://media.discordapp.net/stickers/{}.png?size={size}", self.id)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Channel {
     pub id: String,
@@ -160,6 +241,30 @@ pub struct Channel {
     pub overwrites: Vec<Overwrite>,
     pub last_message_id: Option<String>,
     pub icon: Option<String>,
+    /// Slowmode, in seconds.
+    pub slowmode: u32,
+    /// Voice channels: sound quality in bits per second, and the most people allowed (0 = no limit).
+    pub bitrate: u32,
+    pub user_limit: u32,
+    pub flags: u64,
+    /// Set for threads and forum posts.
+    pub thread: Option<ThreadMeta>,
+    pub owner_id: Option<String>,
+    pub message_count: u64,
+    pub member_count: u64,
+    /// You've joined this thread.
+    pub joined: bool,
+    /// Your notification choice in this thread (THREAD_*).
+    pub notify_flags: u64,
+    /// Tag IDs on a forum post.
+    pub applied_tags: Vec<String>,
+    /// Tags a forum offers.
+    pub tags: Vec<ForumTag>,
+    /// Forum: 0 recently active, 1 date posted.
+    pub default_sort: Option<u8>,
+    /// Forum: 0 not set, 1 list, 2 gallery.
+    pub default_layout: u8,
+    pub default_reaction: Option<ReactionEmoji>,
 }
 
 impl Channel {
@@ -198,15 +303,77 @@ impl Channel {
             parent_id: str_of(v, "parent_id"),
             topic: str_of(v, "topic").filter(|t| !t.is_empty()),
             nsfw: v["nsfw"].as_bool().unwrap_or(false),
+            bitrate: v["bitrate"].as_u64().unwrap_or(0) as u32,
+            user_limit: v["user_limit"].as_u64().unwrap_or(0) as u32,
             recipients,
             overwrites,
             last_message_id: str_of(v, "last_message_id"),
             icon: str_of(v, "icon"),
+            slowmode: v["rate_limit_per_user"].as_u64().unwrap_or(0) as u32,
+            flags: v["flags"].as_u64().unwrap_or(0),
+            thread: v["thread_metadata"].is_object().then(|| {
+                let t = &v["thread_metadata"];
+                ThreadMeta {
+                    archived: t["archived"].as_bool().unwrap_or(false),
+                    locked: t["locked"].as_bool().unwrap_or(false),
+                    auto_archive: t["auto_archive_duration"].as_u64().unwrap_or(4320) as u32,
+                    archived_at: str_of(t, "archive_timestamp"),
+                }
+            }),
+            owner_id: str_of(v, "owner_id"),
+            message_count: v["total_message_sent"].as_u64().max(v["message_count"].as_u64()).unwrap_or(0),
+            member_count: v["member_count"].as_u64().unwrap_or(0),
+            joined: v["member"].is_object(),
+            notify_flags: v["member"]["flags"].as_u64().unwrap_or(0),
+            applied_tags: string_list(&v["applied_tags"]),
+            tags: v["available_tags"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|t| {
+                            Some(ForumTag {
+                                id: str_of(t, "id")?,
+                                name: str_of(t, "name").unwrap_or_default(),
+                                moderated: t["moderated"].as_bool().unwrap_or(false),
+                                emoji: emoji_ref(t),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            default_sort: v["default_sort_order"].as_u64().map(|n| n as u8),
+            default_layout: v["default_forum_layout"].as_u64().unwrap_or(0) as u8,
+            default_reaction: emoji_ref(&v["default_reaction_emoji"]),
         })
     }
 
+    pub fn is_thread(&self) -> bool {
+        matches!(self.kind, CH_ANNOUNCEMENT_THREAD | CH_THREAD | CH_PRIVATE_THREAD)
+    }
+
+    pub fn is_forum(&self) -> bool {
+        matches!(self.kind, CH_FORUM | CH_MEDIA)
+    }
+
+    pub fn archived(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| t.archived)
+    }
+
+    pub fn locked(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| t.locked)
+    }
+
+    pub fn pinned_post(&self) -> bool {
+        self.flags & CH_FLAG_PINNED != 0
+    }
+
+    /// When something last happened here (unix ms).
+    pub fn last_activity_ms(&self) -> i64 {
+        snowflake_ms(self.last_message_id.as_deref().unwrap_or(&self.id)).max(snowflake_ms(&self.id))
+    }
+
     pub fn is_text_like(&self) -> bool {
-        matches!(self.kind, CH_TEXT | CH_ANNOUNCEMENT | CH_DM | CH_GROUP_DM)
+        matches!(self.kind, CH_TEXT | CH_ANNOUNCEMENT | CH_DM | CH_GROUP_DM) || self.is_thread()
     }
 
     pub fn is_voice(&self) -> bool {
@@ -231,7 +398,14 @@ impl Channel {
     }
 }
 
-#[derive(Clone, Debug)]
+/// `emoji_id` / `emoji_name`, as forum tags and default reactions name an emoji.
+fn emoji_ref(v: &Value) -> Option<ReactionEmoji> {
+    let id = str_of(v, "emoji_id").filter(|s| !s.is_empty() && s != "0");
+    let name = str_of(v, "emoji_name");
+    (id.is_some() || name.is_some()).then(|| ReactionEmoji { id, name: name.unwrap_or_default(), animated: false })
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Role {
     pub id: String,
     pub name: String,
@@ -239,6 +413,9 @@ pub struct Role {
     pub position: i64,
     pub color: u32,
     pub hoist: bool,
+    pub mentionable: bool,
+    /// Belongs to a bot or integration; can't be given out or deleted.
+    pub managed: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -257,7 +434,10 @@ pub struct Guild {
     pub owner_id: Option<String>,
     pub roles: Vec<Role>,
     pub channels: Vec<Channel>,
+    /// Active threads we know about (joined ones, plus those in channels you can see).
+    pub threads: Vec<Channel>,
     pub emojis: Vec<Emoji>,
+    pub stickers: Vec<Sticker>,
     pub member_count: Option<u64>,
     pub description: Option<String>,
     pub features: Vec<String>,
@@ -284,6 +464,8 @@ impl Guild {
                             position: r["position"].as_i64().unwrap_or(0),
                             color: r["color"].as_u64().unwrap_or(0) as u32,
                             hoist: r["hoist"].as_bool().unwrap_or(false),
+                            mentionable: r["mentionable"].as_bool().unwrap_or(false),
+                            managed: r["managed"].as_bool().unwrap_or(false),
                         })
                     })
                     .collect()
@@ -295,6 +477,10 @@ impl Guild {
             .map(|a| a.iter().filter_map(|c| Channel::from_json(c, Some(&id), &empty)).collect())
             .unwrap_or_default();
         channels.sort_by_key(|c| (c.position, snowflake(&c.id)));
+        let threads = v["threads"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|c| Channel::from_json(c, Some(&id), &empty)).collect())
+            .unwrap_or_default();
         let emojis = v["emojis"]
             .as_array()
             .map(|a| {
@@ -329,7 +515,9 @@ impl Guild {
             id,
             roles,
             channels,
+            threads,
             emojis,
+            stickers: v["stickers"].as_array().map(|a| a.iter().filter_map(Sticker::from_json).collect()).unwrap_or_default(),
             my_roles,
         })
     }
@@ -390,7 +578,19 @@ impl Guild {
     /// Whether the signed-in user can see a channel. Unknown membership shows everything.
     pub fn can_view(&self, me: &str, ch: &Channel) -> bool {
         let Some(my_roles) = &self.my_roles else { return true };
+        if ch.is_thread() {
+            // Threads follow their channel; private ones are only for people in them (and moderators).
+            let Some(parent) = self.parent_of(ch) else { return ch.joined };
+            let perms = self.permissions_for(me, my_roles, Some(parent));
+            return perms & VIEW_CHANNEL != 0 && (ch.kind != CH_PRIVATE_THREAD || ch.joined || perms & MANAGE_THREADS != 0);
+        }
         self.permissions_for(me, my_roles, Some(ch)) & VIEW_CHANNEL != 0
+    }
+
+    /// The channel a thread belongs to.
+    pub fn parent_of(&self, thread: &Channel) -> Option<&Channel> {
+        let id = thread.parent_id.as_deref()?;
+        self.channels.iter().find(|c| c.id == id)
     }
 
     /// Colour of the highest coloured role among `role_ids`, as 0xRRGGBB.
@@ -494,7 +694,7 @@ impl Embed {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReactionEmoji {
     pub id: Option<String>,
     pub name: String,
@@ -560,7 +760,10 @@ pub struct Message {
     /// (author, content, timestamp) of the replied message, when sent along.
     pub reply_to: Option<(User, String, String)>,
     pub reactions: Vec<Reaction>,
-    pub stickers: Vec<String>,
+    pub stickers: Vec<Sticker>,
+    pub pinned: bool,
+    /// The thread started from this message.
+    pub thread: Option<Box<Channel>>,
     pub kind: u8,
     pub flags: u64,
     pub nonce: Option<String>,
@@ -636,8 +839,10 @@ impl Message {
             reactions,
             stickers: v["sticker_items"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|s| str_of(s, "name")).collect())
+                .map(|a| a.iter().filter_map(Sticker::from_json).collect())
                 .unwrap_or_default(),
+            pinned: v["pinned"].as_bool().unwrap_or(false),
+            thread: Channel::from_json(&v["thread"], v["guild_id"].as_str(), &HashMap::new()).map(Box::new),
             kind: v["type"].as_u64().unwrap_or(0) as u8,
             flags: v["flags"].as_u64().unwrap_or(0),
             nonce: match &v["nonce"] {
@@ -743,6 +948,8 @@ pub struct MuteSettings {
     pub guilds: Vec<String>,
     pub channels: Vec<String>,
     pub suppress_everyone: Vec<String>,
+    /// Per server or channel: 0 all messages, 1 only mentions, 2 nothing. Missing = use the default.
+    pub notify: HashMap<String, u8>,
 }
 
 /// One row of a server's member list.

@@ -105,11 +105,14 @@ impl Client {
         v.stream = StreamUi::Starting;
         let (guild_id, channel_id) = (v.guild_id.clone(), v.channel_id.clone());
         self.send(Command::StartStream { guild_id, channel_id });
-        self.toast("Sharing your screen at 720p 30fps.", false);
+        let q = crate::video::my_quality();
+        self.toast(format!("Sharing your screen at {}p {}fps.", q.h, q.fps), false);
     }
 
     pub fn leave_voice(&mut self) {
         let Some(v) = self.voice.take() else { return };
+        self.more.watching = None;
+        self.more.camera = false;
         self.speaking.clear();
         if self.demo {
             let me = self.me_id().to_owned();
@@ -192,6 +195,8 @@ impl Client {
                 match &s {
                     VoiceStatus::Failed(msg) => self.toast(msg.clone(), true),
                     VoiceStatus::Disconnected => {
+                        self.more.watching = None;
+                        self.more.camera = false;
                         self.voice = None;
                         self.speaking.clear();
                         return;
@@ -215,6 +220,15 @@ impl Client {
                     v.stream = if on { StreamUi::Live } else { StreamUi::Off };
                 }
             }
+            VoiceEvent::Camera(on) => {
+                self.more.camera = on;
+                let me = self.me_id().to_owned();
+                if let Some(vs) = self.voice_states.get_mut(&me) {
+                    vs.self_video = on;
+                }
+            }
+            VoiceEvent::Picture => {}
+            VoiceEvent::WatchEnded => self.more.watching = None,
         }
     }
 
@@ -293,6 +307,15 @@ pub fn participants(ui: &mut Ui, c: &Client, channel_id: &str, width: f32, acts:
             let font = fh(10.0);
             let w = 34.0;
             let lr = Rect::from_center_size(pos2(x - w / 2.0, r.center().y), vec2(w, 16.0));
+            // Click the badge to watch, once you're in the channel yourself.
+            let here = c.voice.as_ref().is_some_and(|v| v.channel_id == channel_id);
+            if here && s.user_id != c.me_id() {
+                let live = ui.interact(lr, Id::new(("vc-live", &s.user_id)), Sense::click()).on_hover_text("Watch Stream");
+                if live.clicked() {
+                    acts.push(Action::Do(super::net::Do::Watch(Some(s.user_id.clone()))));
+                    acts.push(Action::SelectChannel(channel_id.to_owned()));
+                }
+            }
             ui.painter().rect_filled(lr, 8.0, pal.red);
             ui.painter().text(lr.center(), Align2::CENTER_CENTER, "LIVE", font, Color32::WHITE);
             room -= w + 4.0;
@@ -306,7 +329,7 @@ pub fn participants(ui: &mut Ui, c: &Client, channel_id: &str, width: f32, acts:
                 anchor: pos2(r.right() + 8.0, r.top()),
             });
         }
-        user_volume_menu(&resp, c, &s.user_id, acts);
+        super::vc_more::user_menu(&resp, c, s, acts);
     }
 }
 
@@ -347,7 +370,7 @@ pub fn panel(ui: &mut Ui, rect: Rect, c: &Client, acts: &mut Vec<Action>) {
         ui.painter().rect_filled(Rect::from_min_max(pos2(x, base.y - h), pos2(x + 3.0, base.y)), 1.0, col);
     }
     let tx = rect.left() + 34.0;
-    let room = rect.width() - 34.0 - 84.0;
+    let room = rect.width() - 34.0 - 156.0;
     text_fit(ui.painter(), pos2(tx, rect.top() + 20.0), Align2::LEFT_CENTER, label, fh(14.0), col, room);
     let ch = c.find_channel(&v.channel_id);
     let place = match (ch, v.guild_id.as_deref().and_then(|g| c.guild(g))) {
@@ -372,6 +395,29 @@ pub fn panel(ui: &mut Ui, rect: Rect, c: &Client, acts: &mut Vec<Action>) {
         let t = format!("{:02}:{:02}", secs / 60, secs % 60);
         ui.painter().text(pos2(tx, rect.top() + 52.0), Align2::LEFT_CENTER, t, f(11.0), pal.muted);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+    }
+
+    // Soundboard
+    let br = Rect::from_center_size(pos2(rect.right() - 132.0, rect.top() + 28.0), Vec2::splat(32.0));
+    let bresp = ui.interact(br, Id::new("vc-sounds"), Sense::click()).on_hover_text("Open Soundboard");
+    if bresp.hovered() {
+        ui.painter().rect_filled(br, 6.0, pal.hover);
+    }
+    icons::paint(ui.painter(), Rect::from_center_size(br.center(), Vec2::splat(20.0)), Icon::Megaphone, if bresp.hovered() { pal.header } else { pal.secondary });
+    if bresp.clicked() {
+        acts.push(Action::Do(super::net::Do::Soundboard));
+    }
+
+    // Camera
+    let cr = Rect::from_center_size(pos2(rect.right() - 96.0, rect.top() + 28.0), Vec2::splat(32.0));
+    let cresp = ui.interact(cr, Id::new("vc-camera"), Sense::click()).on_hover_text(if c.more.camera { "Turn Off Camera" } else { "Turn On Camera" });
+    if cresp.hovered() {
+        ui.painter().rect_filled(cr, 6.0, pal.hover);
+    }
+    let ccol = if c.more.camera { pal.green } else if cresp.hovered() { pal.header } else { pal.secondary };
+    icons::paint(ui.painter(), Rect::from_center_size(cr.center(), Vec2::splat(20.0)), Icon::Camera, ccol);
+    if cresp.clicked() {
+        acts.push(Action::Do(super::net::Do::ToggleCamera));
     }
 
     // Share screen
@@ -405,5 +451,192 @@ pub fn panel(ui: &mut Ui, rect: Rect, c: &Client, acts: &mut Vec<Action>) {
     icons::paint(ui.painter(), Rect::from_center_size(br.center(), Vec2::splat(20.0)), Icon::Hangup, if bresp.hovered() { pal.red } else { pal.secondary });
     if bresp.clicked() {
         acts.push(Action::LeaveVoice);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Video stage: streams and cameras of the voice channel you're in
+// ---------------------------------------------------------------------------
+
+/// The newest picture of a video as a texture, uploaded again only when it changes.
+fn video_texture(ctx: &egui::Context, key: &str) -> Option<(egui::TextureId, Vec2)> {
+    let serial = crate::video::serial(key)?;
+    let id = Id::new(("video-tex", key));
+    let have: Option<(u64, egui::TextureHandle)> = ctx.data(|d| d.get_temp(id));
+    if let Some((s, tex)) = &have {
+        if *s == serial {
+            return Some((tex.id(), tex.size_vec2()));
+        }
+    }
+    let image = crate::video::with(key, |p| egui::ColorImage::from_rgba_unmultiplied([p.w, p.h], &p.rgba))?;
+    let tex = match have {
+        Some((_, mut tex)) => {
+            tex.set(image, egui::TextureOptions::LINEAR);
+            tex
+        }
+        None => ctx.load_texture(format!("video:{key}"), image, egui::TextureOptions::LINEAR),
+    };
+    let out = (tex.id(), tex.size_vec2());
+    ctx.data_mut(|d| d.insert_temp(id, (serial, tex)));
+    Some(out)
+}
+
+/// The largest rect of the picture's shape that fits inside `area`, centred.
+pub fn fit_inside(area: Rect, size: Vec2) -> Rect {
+    if size.x <= 0.0 || size.y <= 0.0 {
+        return area;
+    }
+    let scale = (area.width() / size.x).min(area.height() / size.y);
+    Rect::from_center_size(area.center(), size * scale)
+}
+
+enum Tile<'a> {
+    /// A stream we're watching.
+    Stream(&'a VoiceState),
+    /// A stream we could watch.
+    Offer(&'a VoiceState),
+    Camera(&'a VoiceState),
+}
+
+/// Draws the video tiles above the chat of the voice channel (or DM call)
+/// you're connected to. Returns the height it used; 0 when there's no video.
+pub fn stage(ui: &mut Ui, area: Rect, c: &Client, ch: &Channel, acts: &mut Vec<Action>) -> f32 {
+    let Some(v) = &c.voice else { return 0.0 };
+    if v.channel_id != ch.id {
+        return 0.0;
+    }
+    let me = c.me_id();
+    let members = c.voice_members(&ch.id);
+    let mut tiles = Vec::new();
+    for s in &members {
+        if s.self_stream && s.user_id != me {
+            tiles.push(if c.more.watching.as_deref() == Some(s.user_id.as_str()) { Tile::Stream(s) } else { Tile::Offer(s) });
+        }
+        if s.self_video {
+            tiles.push(Tile::Camera(s));
+        }
+    }
+    if tiles.is_empty() {
+        return 0.0;
+    }
+    let pal = p();
+    let h = (area.height() * 0.55).clamp(160.0, 420.0).min(area.height() - 120.0).max(0.0);
+    if h < 120.0 {
+        return 0.0;
+    }
+    let rect = Rect::from_min_size(area.min, vec2(area.width(), h));
+    ui.painter().rect_filled(rect, 0.0, Color32::BLACK);
+    // A watched stream takes the whole stage with the rest in a strip below it.
+    let big = tiles.iter().position(|t| matches!(t, Tile::Stream(_)));
+    let inner = rect.shrink(8.0);
+    let mut slots: Vec<Rect> = Vec::with_capacity(tiles.len());
+    match big {
+        Some(_) if tiles.len() > 1 => {
+            let strip = 96.0;
+            let top = Rect::from_min_max(inner.min, pos2(inner.right(), inner.bottom() - strip - 8.0));
+            let n = tiles.len() - 1;
+            let w = ((inner.width() - 8.0 * (n as f32 - 1.0)) / n as f32).min(strip * 16.0 / 9.0);
+            let total = w * n as f32 + 8.0 * (n as f32 - 1.0);
+            let mut x = inner.center().x - total / 2.0;
+            for (i, _) in tiles.iter().enumerate() {
+                if Some(i) == big {
+                    slots.push(top);
+                } else {
+                    slots.push(Rect::from_min_size(pos2(x, inner.bottom() - strip), vec2(w, strip)));
+                    x += w + 8.0;
+                }
+            }
+        }
+        _ => {
+            let n = tiles.len();
+            let cols = (n as f32).sqrt().ceil().max(1.0) as usize;
+            let rows = n.div_ceil(cols);
+            let cw = (inner.width() - 8.0 * (cols as f32 - 1.0)) / cols as f32;
+            let rh = (inner.height() - 8.0 * (rows as f32 - 1.0)) / rows as f32;
+            for i in 0..n {
+                let (col, row) = (i % cols, i / cols);
+                let cell = Rect::from_min_size(pos2(inner.left() + col as f32 * (cw + 8.0), inner.top() + row as f32 * (rh + 8.0)), vec2(cw, rh));
+                slots.push(fit_inside(cell, vec2(16.0, 9.0)));
+            }
+        }
+    }
+    for (tile, slot) in tiles.iter().zip(slots) {
+        let (s, key, stream) = match tile {
+            Tile::Stream(s) => (*s, Some(crate::video::stream_key(&s.user_id)), true),
+            Tile::Offer(s) => (*s, None, true),
+            Tile::Camera(s) if s.user_id == me => (*s, Some(crate::camera::PREVIEW.to_owned()), false),
+            Tile::Camera(s) => (*s, Some(crate::video::camera_key(&s.user_id)), false),
+        };
+        let name = c.voice_name(s);
+        let user = c.voice_user(s);
+        ui.painter().rect_filled(slot, 8.0, pal.rail);
+        let picture = key.as_deref().and_then(|k| video_texture(ui.ctx(), k));
+        match picture {
+            Some((tex, size)) => {
+                let r = fit_inside(slot, size);
+                ui.painter().image(tex, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            None => {
+                let a = slot.height().min(slot.width()) * 0.3;
+                let ar = Rect::from_center_size(slot.center() - vec2(0.0, if matches!(tile, Tile::Offer(_)) { 18.0 } else { 0.0 }), Vec2::splat(a.clamp(24.0, 80.0)));
+                paint_image(ui, ar, ar.width() / 2.0, Some(&user.avatar_url_sized(160, false)), user.display_name(), pal.selected);
+                match tile {
+                    Tile::Offer(_) => {
+                        let b = Rect::from_center_size(pos2(slot.center().x, ar.bottom() + 26.0), vec2(124.0, 32.0));
+                        let resp = ui.interact(b, Id::new(("watch", &s.user_id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        ui.painter().rect_filled(b, 16.0, if resp.hovered() { Color32::from_white_alpha(60) } else { Color32::from_white_alpha(36) });
+                        ui.painter().text(b.center(), Align2::CENTER_CENTER, "Watch Stream", fm(14.0), Color32::WHITE);
+                        if resp.clicked() {
+                            acts.push(Action::Do(super::net::Do::Watch(Some(s.user_id.clone()))));
+                        }
+                    }
+                    _ => {
+                        ui.painter().text(pos2(slot.center().x, ar.bottom() + 16.0), Align2::CENTER_CENTER, "Waiting for video…", f(12.0), Color32::from_gray(170));
+                    }
+                }
+            }
+        }
+        if c.speaking.contains(&s.user_id) && !stream {
+            ui.painter().rect_stroke(slot, 8.0, Stroke::new(2.0, pal.green), egui::StrokeKind::Inside);
+        }
+        // Name plate, bottom left; LIVE badge for streams.
+        let font = fm(13.0);
+        let nw = text_width(ui.ctx(), &name, font.clone()).min(slot.width() - 24.0);
+        let plate = Rect::from_min_size(pos2(slot.left() + 8.0, slot.bottom() - 30.0), vec2(nw + 16.0, 22.0));
+        ui.painter().rect_filled(plate, 6.0, Color32::from_black_alpha(150));
+        text_fit(ui.painter(), pos2(plate.left() + 8.0, plate.center().y), Align2::LEFT_CENTER, &name, font, Color32::WHITE, nw);
+        if stream {
+            let lr = Rect::from_min_size(pos2(slot.right() - 46.0, slot.top() + 8.0), vec2(38.0, 18.0));
+            ui.painter().rect_filled(lr, 9.0, pal.red);
+            ui.painter().text(lr.center(), Align2::CENTER_CENTER, "LIVE", fh(11.0), Color32::WHITE);
+        }
+        if matches!(tile, Tile::Stream(_)) {
+            let hovered = ui.rect_contains_pointer(slot);
+            let b = Rect::from_min_size(pos2(slot.right() - 142.0, slot.bottom() - 36.0), vec2(134.0, 28.0));
+            if hovered {
+                let resp = ui.interact(b, Id::new(("unwatch", &s.user_id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                ui.painter().rect_filled(b, 14.0, if resp.hovered() { pal.red } else { Color32::from_black_alpha(170) });
+                ui.painter().text(b.center(), Align2::CENTER_CENTER, "Stop Watching", fm(13.0), Color32::WHITE);
+                if resp.clicked() {
+                    acts.push(Action::Do(super::net::Do::Watch(None)));
+                }
+            }
+        }
+    }
+    hline(ui.painter(), rect.left(), rect.right(), rect.bottom());
+    h
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+
+    #[test]
+    fn pictures_keep_their_shape() {
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        let r = fit_inside(area, vec2(16.0, 9.0));
+        assert_eq!(r.width(), 400.0);
+        assert_eq!(r.height(), 225.0);
+        assert_eq!(r.center(), area.center());
     }
 }
